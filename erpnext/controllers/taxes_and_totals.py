@@ -1052,6 +1052,7 @@ class calculate_taxes_and_totals:
 		from erpnext.accounts.discount_exempt_rows import (
 			DiscountRow,
 			cross_rate_allowed,
+			is_traced_return,
 			order_discount_exemptions,
 			plan_discount,
 			return_original,
@@ -1059,10 +1060,10 @@ class calculate_taxes_and_totals:
 
 		if not total_for_discount_amount:
 			return None
-		if self.doc.get("is_return") and self.doc.get("return_against"):
+		if is_traced_return(self.doc):
 			original = return_original(self.doc)
 			if not original or not original.has_exempt_row:
-				return None  # a return of an invoice with no deposit: exactly upstream (N1)
+				return None  # a selling return of an invoice with no deposit: upstream (N1)
 		mirror = getattr(self, "_mirror", None)
 		if mirror is not None:
 			return self._mirror_weights(mirror, total_for_discount_amount)
@@ -1107,7 +1108,9 @@ class calculate_taxes_and_totals:
 		if not original or not original.has_exempt_row:
 			return None
 		if not flt(original.discount_amount):
-			if flt(self.doc.discount_amount) and self.doc.get("_action") and not self.doc.get("is_pos"):
+			if flt(self.doc.discount_amount) and self.doc.get("is_pos"):
+				self._log_return_discount_on_till()
+			elif flt(self.doc.discount_amount) and self.doc.get("_action"):
 				frappe.throw(
 					_(
 						"{0} had no discount, so its credit note cannot carry one: a discount here would come off the container deposits returned. Remove the discount."
@@ -1123,6 +1126,30 @@ class calculate_taxes_and_totals:
 			(lambda row: self._tax_treatment(row)[1]) if grand_total_basis else (lambda row: 1.0),
 			self.doc.precision("discount_amount"),
 		)
+
+	def _log_return_discount_on_till(self):
+		"""A till credit note for an undiscounted deposit invoice carries a discount: a till
+		return is never refused, so it books as upstream and is logged once, after the
+		submit commits (framework#395 R5)."""
+		from functools import partial
+
+		from frappe.utils import fmt_money
+
+		from erpnext.accounts.discount_exempt_rows import log_deposit_under_credit
+
+		if self.doc.get("_action") != "submit" or self.doc.flags.get("deposit_under_credit_logged"):
+			return
+		self.doc.flags.deposit_under_credit_logged = True
+		text = _(
+			"{0} {1} (company {2}): a till credit note for {3}, which had no discount, carried a discount of {4}. It was booked as upstream ERPNext does, so the container deposits returned may carry part of it. What to do: check the deposits account against the deposits this credit note returned. PR-Foundry/framework#395."
+		).format(
+			self.doc.doctype,
+			self.doc.name,
+			self.doc.company,
+			self.doc.return_against,
+			fmt_money(self.doc.discount_amount, currency=self.doc.currency),
+		)
+		frappe.db.after_commit.add(partial(log_deposit_under_credit, self.doc.doctype, self.doc.name, text))
 
 	def _mirror_weights(self, mirror, total_for_discount_amount):
 		"""Weights that give each credit-note row exactly its mirrored target (framework#395 I1)."""

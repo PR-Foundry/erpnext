@@ -1504,3 +1504,173 @@ class TestReturnsRoundTwo(ExemptRowsTestCase):
 				self.assertEqual(flt(returned, 2), flt(-original / 2, 2))
 				self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
 				frappe.delete_doc("Sales Invoice", credit.name, force=True, ignore_permissions=True)
+
+
+class TestReturnsRoundThree(ExemptRowsTestCase):
+	"""framework#395 server re-review 2: R1 (cumulative credit notes), R2 (compounding
+	taxes), R3 (unlinked rows), R4 (purchase returns), R5 (till credit-note discount)."""
+
+	def _invoice(self, lines, **values):
+		si = self._doc("Sales Invoice", lines, apply_discount_on="Grand Total", **values)
+		si.insert(ignore_permissions=True)
+		si.submit()
+		return si
+
+	def _credit(self, si, qty=None, unlink=(), keep=None):
+		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
+
+		_clear_request_cache()
+		credit = make_sales_return(si.name)
+		if keep:
+			credit.items = [row for row in credit.items if row.item_code in keep]
+		for row in credit.items:
+			if qty and row.item_code in qty:
+				row.qty = qty[row.item_code]
+			if row.item_code in unlink:
+				row.sales_invoice_item = None
+		return credit
+
+	def _returned_in(self, si, parts, portion):
+		notes = []
+		for _ in range(parts):
+			credit = self._credit(si, qty={row.item_code: -portion for row in si.items})
+			credit.insert(ignore_permissions=True)
+			credit.submit()
+			notes.append(credit)
+		return notes
+
+	def _assert_reverses(self, si, notes):
+		self.assertEqual(flt(sum(flt(note.discount_amount) for note in notes), 2), -flt(si.discount_amount))
+		self.assertEqual(flt(sum(flt(note.grand_total) for note in notes), 2), -flt(si.grand_total))
+		for code in {row.item_code for row in si.items}:
+			given_back = sum(flt(self._row(note, code).distributed_discount_amount) for note in notes)
+			self.assertEqual(flt(given_back, 2), -flt(self._row(si, code).distributed_discount_amount))
+
+	def test_two_half_credit_notes_give_back_exactly_the_discount(self):
+		"""R1: D = 5.03 in two halves: each on its own rounds to 2.52 (5.04 in all).
+		Mutation: drop the earlier notes from the cumulative sum."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 2), (self.deposit, 2)], discount_amount=5.03, taxes=self._tax_rows()
+		)
+		self._assert_reverses(si, self._returned_in(si, 2, 1))
+
+	def test_three_third_credit_notes_give_back_exactly_the_discount(self):
+		"""R1: D = 5.02 in three thirds: each on its own rounds to 1.67 (5.01 in all)."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 3), (self.deposit, 3)], discount_amount=5.02, taxes=self._tax_rows()
+		)
+		self._assert_reverses(si, self._returned_in(si, 3, 1))
+
+	def test_two_discounted_rows_each_land_on_their_own_share(self):
+		"""R1 per row: with two discounted products, the cents left over cannot all be put
+		right on the largest row, so each row must subtract what earlier notes gave back.
+		Mutation: forget the earlier notes' row shares."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 2), (self.other, 2), (self.deposit, 2)],
+			discount_amount=7.31,
+			taxes=self._tax_rows(),
+		)
+		self._assert_reverses(si, self._returned_in(si, 2, 1))
+
+	def test_a_cancelled_credit_note_does_not_count(self):
+		"""R1. Mutation: count every earlier note, cancelled ones too."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 2), (self.deposit, 2)], discount_amount=5.03, taxes=self._tax_rows()
+		)
+		first = self._returned_in(si, 1, 1)[0]
+		first.cancel()
+
+		again = self._credit(si, qty={self.product: -1, self.deposit: -1})
+		again.insert(ignore_permissions=True)
+
+		self.assertEqual(flt(again.discount_amount), flt(first.discount_amount))
+
+	def test_a_compounding_tax_partial_return_uses_the_exemption_plan(self):
+		"""R2, the reviewer's case: D = 9 on 90 at 15% and 20 at 0%, with a 1% levy on the
+		VAT row and the jars; the 15% product alone comes back. A gross fraction is unknown,
+		so the return takes round 1's plan, and the GL posts nothing to Round Off. Mutation:
+		read a compounding row's factor as 1 (a net fraction: about 0.18 off)."""
+		_exempt.add(self.deposit)
+		vat = self._item(f"_Test 394 Ninety {self.tag}", 90)
+		untaxed = self._taxed_item("Twenty 0", 20, self.zero_template)
+		taxes = [
+			*self._tax_rows(),
+			{
+				"charge_type": "On Previous Row Total",
+				"row_id": 1,
+				"account_head": self.tax_account,
+				"description": "Levy",
+				"rate": 1,
+			},
+		]
+		si = self._invoice([(vat, 1), (untaxed, 1), (self.deposit, 2)], discount_amount=9, taxes=taxes)
+		credit = self._credit(si, keep={vat})
+		credit.insert(ignore_permissions=True)
+		credit.submit()
+
+		round_off = frappe.get_cached_value("Company", self.company, "round_off_account")
+		posted = frappe.get_all(
+			"GL Entry",
+			filters={"voucher_no": credit.name, "account": round_off, "is_cancelled": 0},
+			fields=["debit", "credit"],
+		)
+		self.assertEqual(flt(sum(flt(row.debit) - flt(row.credit) for row in posted), 2), 0)
+
+	def test_an_unlinked_row_takes_no_mirrored_share(self):
+		"""R3: the second product's row is not linked to its original: it carries none, the
+		traced rows carry theirs. Mutation: give an unlinked row a share (or skip the mirror)."""
+		_exempt.add(self.deposit)
+		si = self._invoice([(self.product, 2), (self.other, 2), (self.deposit, 2)], discount_amount=9)
+		credit = self._credit(si, unlink={self.other})
+		credit.insert(ignore_permissions=True)
+
+		self.assertEqual(flt(self._row(credit, self.other).distributed_discount_amount), 0)
+		self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(
+			flt(self._row(credit, self.product).distributed_discount_amount),
+			-flt(self._row(si, self.product).distributed_discount_amount),
+		)
+
+	def test_a_purchase_return_keeps_the_deposit_exemption(self):
+		"""R4: a purchase return is not a traced selling return, so the hook still keeps
+		its deposit row out of the discount. Mutation: exit early for every return."""
+		_exempt.add(self.deposit)
+		doc = frappe.new_doc("Purchase Invoice")
+		doc.update(
+			{
+				"company": self.company,
+				"currency": self.currency,
+				"conversion_rate": 1,
+				"is_return": 1,
+				"return_against": f"_Test 394 PINV {self.tag}",
+				"apply_discount_on": "Grand Total",
+				"discount_amount": -9,
+			}
+		)
+		for code, rate in ((self.product, PRODUCT_RATE), (self.deposit, DEPOSIT_RATE)):
+			doc.append(
+				"items",
+				{"item_code": code, "qty": -2, "rate": rate, "price_list_rate": rate, "conversion_factor": 1},
+			)
+		doc.calculate_taxes_and_totals()
+
+		self.assertEqual(flt(self._row(doc, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(flt(self._row(doc, self.deposit).net_amount), -2 * DEPOSIT_RATE)
+
+	def test_a_till_credit_note_with_a_typed_discount_is_logged(self):
+		"""R5: the invoice had no discount; a till credit note carries one. A till return is
+		never refused: it books and one log is registered. Mutation: book it silently."""
+		_exempt.add(self.deposit)
+		si = self._invoice([(self.product, 2), (self.deposit, 2)])
+		credit = self._credit(si)
+		credit.is_pos = 1
+		credit.discount_amount = -3
+		credit._action = "submit"
+		credit.calculate_taxes_and_totals()
+
+		self.assertEqual(self._pending_titles(), [DEPOSIT_UNDER_CREDIT_LOG])
+		self.assertIn("had no discount", self._pending_logs()[0].args[2])
