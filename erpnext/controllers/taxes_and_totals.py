@@ -917,6 +917,14 @@ class calculate_taxes_and_totals:
 				self.doc.precision("discount_amount"),
 			)
 
+		# PR-Foundry fork patch (framework#395 N1, N3): a credit note traced to a deposit
+		# invoice gives back its original's discount, scaled to what is returned, before the
+		# check below judges it (a deposits-only credit note then carries none).
+		self._mirror = self._return_mirror()
+		if self._mirror is not None:
+			self.doc.additional_discount_percentage = 0
+			self.doc.discount_amount = self._mirror.discount
+
 		discount_amount = self.doc.discount_amount or 0
 		grand_total = self.doc.grand_total
 
@@ -1044,18 +1052,20 @@ class calculate_taxes_and_totals:
 		from erpnext.accounts.discount_exempt_rows import (
 			DiscountRow,
 			cross_rate_allowed,
-			mirrored_return_shares,
 			order_discount_exemptions,
 			plan_discount,
+			return_original,
 		)
 
 		if not total_for_discount_amount:
 			return None
-		shares = mirrored_return_shares(self.doc, self._items)
-		if shares is not None:
-			weights = self._mirror_weights(shares, total_for_discount_amount)
-			if weights is not None:
-				return weights
+		if self.doc.get("is_return") and self.doc.get("return_against"):
+			original = return_original(self.doc)
+			if not original or not original.has_exempt_row:
+				return None  # a return of an invoice with no deposit: exactly upstream (N1)
+		mirror = getattr(self, "_mirror", None)
+		if mirror is not None:
+			return self._mirror_weights(mirror, total_for_discount_amount)
 		exempt, mode = order_discount_exemptions(self.doc, self._items)
 		if not exempt:
 			return None
@@ -1080,33 +1090,48 @@ class calculate_taxes_and_totals:
 			return self._discount_not_movable(plan.refusal, exempt, weights)
 		return weights
 
-	def _mirror_weights(self, shares, total_for_discount_amount):
-		"""Weights that give each return row exactly its mirrored share (framework#395 I1).
+	def _return_mirror(self):
+		"""The mirror of a credit note for a deposit invoice (``discount_exempt_rows.return_mirror``).
 
-		The return's discount becomes the sum of those shares (their gross under a Grand
-		Total discount, as the original's discount was), replacing the copied one, so the
-		spread lands each share on its own row and the totals stay consistent. None (the
-		caller falls back to the exemption plan) when a row's gross cannot be derived (a
-		compounding tax).
+		None for every other return (upstream as is) and for a document that is not a return.
+		A discount typed onto a credit note whose deposit invoice carried none is refused on
+		a save (framework#395 N6): it would land on the deposits returned.
 		"""
-		grand_total_basis = self.doc.apply_discount_on != "Net Total" and self.doc.get("taxes")
-		discount = 0.0
-		for item in self._items:
-			factor = self._tax_treatment(item)[1] if grand_total_basis else 1.0
-			if factor is None:
-				return None
-			discount += shares[id(item)] * factor
-		discount = flt(discount, self.doc.precision("discount_amount"))
-		self.doc.additional_discount_percentage = 0
-		self.doc.discount_amount = discount
-		self.doc.base_discount_amount = flt(
-			discount * self.doc.conversion_rate, self.doc.precision("base_discount_amount")
+		from erpnext.accounts.discount_exempt_rows import (
+			ReturnDiscountError,
+			return_mirror,
+			return_original,
 		)
+
+		original = return_original(self.doc)
+		if not original or not original.has_exempt_row:
+			return None
+		if not flt(original.discount_amount):
+			if flt(self.doc.discount_amount) and self.doc.get("_action") and not self.doc.get("is_pos"):
+				frappe.throw(
+					_(
+						"{0} had no discount, so its credit note cannot carry one: a discount here would come off the container deposits returned. Remove the discount."
+					).format(self.doc.return_against),
+					exc=ReturnDiscountError,
+					title=_("Discount not applied"),
+				)
+			return None
+		grand_total_basis = self.doc.apply_discount_on != "Net Total" and self.doc.get("taxes")
+		return return_mirror(
+			self.doc,
+			self._items,
+			(lambda row: self._tax_treatment(row)[1]) if grand_total_basis else (lambda row: 1.0),
+			self.doc.precision("discount_amount"),
+		)
+
+	def _mirror_weights(self, mirror, total_for_discount_amount):
+		"""Weights that give each credit-note row exactly its mirrored target (framework#395 I1)."""
+		discount = flt(self.doc.discount_amount)
 		if not discount:
 			return {id(item): 0 for item in self._items}
 		return {
 			id(item): (
-				shares[id(item)] * total_for_discount_amount / (discount * flt(item.net_amount))
+				mirror.targets[id(item)] * total_for_discount_amount / (discount * flt(item.net_amount))
 				if flt(item.net_amount)
 				else 0
 			)
@@ -1151,8 +1176,6 @@ class calculate_taxes_and_totals:
 
 		if self.doc.get("is_pos"):
 			self._unmovable_on_pos = (message, exempt, reason)
-			return weights
-		if self.doc.get("is_return"):
 			return weights
 		if self.doc.get("_action"):
 			frappe.throw(message, exc=REFUSAL_ERRORS[reason], title=_("Discount not applied"))
@@ -1252,7 +1275,13 @@ class calculate_taxes_and_totals:
 			if doc.get("_action") != "submit" or doc.flags.get("deposit_line_discount_logged"):
 				return
 			doc.flags.deposit_line_discount_logged = True
-			short = sum(flt(item.price_list_rate) * flt(item.qty) - flt(item.amount) for item in rows)
+			# The rate before the discount: the price list rate, else the rate plus the
+			# per-unit discount (a till row may carry no price list rate) (framework#395 N5).
+			short = sum(
+				((flt(item.price_list_rate) or flt(item.rate) + flt(item.discount_amount)) - flt(item.rate))
+				* flt(item.qty)
+				for item in rows
+			)
 			text = _(
 				"{0} {1} (company {2}): the deposit line {3} was discounted by {4} on a paid till sale, so the deposits account is under-credited by that amount. What to do: post a Journal Entry crediting the deposits account {4} and debiting the account the products' income was booked to. PR-Foundry/framework#395."
 			).format(doc.doctype, doc.name, doc.company, names, fmt_money(short, currency=doc.currency))

@@ -32,6 +32,7 @@ from erpnext.accounts.discount_exempt_rows import (
 	DepositLineDiscountError,
 	DiscountNotMovableError,
 	DiscountRow,
+	ReturnDiscountError,
 	cross_rate_allowed,
 	deposit_under_credit_message,
 	discount_mode,
@@ -1313,25 +1314,193 @@ class TestRoundOne(ExemptRowsTestCase):
 		doc.calculate_taxes_and_totals()
 		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
 
-	def test_a_return_with_an_untraced_row_is_never_refused(self):
-		"""I1. A credit note whose deposit row is not linked to its original cannot mirror
-		shares; it still never refuses (the discount was the original's). Mutation: let a
-		return refuse like a sale (deposits only, the copied discount is larger than any
-		product on it)."""
-		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
 
-		_exempt.add(self.deposit)
-		si = self._doc(
-			"Sales Invoice",
-			[(self.product, 2), (self.deposit, 2)],
-			apply_discount_on="Grand Total",
-			discount_amount=9,
-		)
+class TestReturnsRoundTwo(ExemptRowsTestCase):
+	"""framework#395 server re-review: N1 (exact, scoped mirror), N2 (untraced returns),
+	N3 (deposits-only credit note and upstream's cap), N5 (line-discount log), N6."""
+
+	def _invoice(self, lines, **values):
+		si = self._doc("Sales Invoice", lines, apply_discount_on="Grand Total", **values)
 		si.insert(ignore_permissions=True)
 		si.submit()
-		credit = make_sales_return(si.name)
-		credit.items = [row for row in credit.items if row.item_code == self.deposit]
-		credit.items[0].sales_invoice_item = None
+		return si
+
+	def _credit(self, si, keep=None, qty=None, unlink=()):
+		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
+
 		_clear_request_cache()
+		credit = make_sales_return(si.name)
+		if keep:
+			credit.items = [row for row in credit.items if row.item_code in keep]
+		for row in credit.items:
+			if qty and row.item_code in qty:
+				row.qty = qty[row.item_code]
+			if row.item_code in unlink:
+				row.sales_invoice_item = None
+		return credit
+
+	def test_a_full_credit_note_of_a_deposit_invoice_gives_back_exactly_its_discount(self):
+		"""N1: 2 x 45 and 2 jars at 15%, a 5.02 discount. Rebuilding the discount from the
+		rounded shares gives 5.03 and leaves a cent outstanding. Mutation: sum the shares'
+		gross instead of scaling the original's discount."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 2), (self.deposit, 2)], discount_amount=5.02, taxes=self._tax_rows()
+		)
+		self.assertEqual(flt(self._row(si, self.deposit).distributed_discount_amount), 0)
+
+		credit = self._credit(si)
 		credit.insert(ignore_permissions=True)
-		self.assertEqual(credit.docstatus, 0)
+
+		self.assertEqual(flt(credit.discount_amount), -5.02)
+		self.assertEqual(flt(credit.grand_total), -flt(si.grand_total))
+		self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(
+			flt(self._row(credit, self.product).distributed_discount_amount),
+			-flt(self._row(si, self.product).distributed_discount_amount),
+		)
+
+	def test_a_return_of_an_invoice_without_deposits_is_upstream(self):
+		"""N1: no registered exempt row, so the hook path never runs. The reviewer's case:
+		2 x 45 at 15%, discount 5.02; the full credit note is -98.48 with discount -5.02.
+		Mutation: mirror every traced return (the hook path runs on every company)."""
+		si = self._invoice([(self.product, 2)], discount_amount=5.02, taxes=self._tax_rows())
+		self.assertEqual(flt(si.grand_total), 98.48)
+
+		credit = self._credit(si)
+		with patch(
+			"erpnext.accounts.discount_exempt_rows.return_mirror", side_effect=AssertionError("mirror ran")
+		):
+			credit.insert(ignore_permissions=True)
+
+		self.assertEqual(flt(credit.grand_total), -98.48)
+		self.assertEqual(flt(credit.discount_amount), -5.02)
+
+	def test_a_partial_credit_note_of_a_deposit_invoice(self):
+		"""N1: one product and one jar back. The discount is the original's scaled by the
+		gross share returned; the jar takes none. Mutation: leave the copied whole discount."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 2), (self.deposit, 2)], discount_amount=5.02, taxes=self._tax_rows()
+		)
+		original = flt(self._row(si, self.product).distributed_discount_amount)
+
+		credit = self._credit(si, qty={self.product: -1, self.deposit: -1})
+		credit.insert(ignore_permissions=True)
+
+		self.assertEqual(flt(credit.discount_amount), flt(-5.02 / 2, 2))
+		self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(flt(self._row(credit, self.deposit).net_amount), -DEPOSIT_RATE)
+		self.assertEqual(
+			flt(self._row(credit, self.product).distributed_discount_amount), flt(-original / 2, 2)
+		)
+
+	def test_a_deposits_only_credit_note_below_the_discount_is_not_capped_upstream(self):
+		"""N3: a R100 product and one R7 jar, discount 9. The jar's credit note copies -9
+		against -7, which upstream's cap refuses before the mirror. Mutation: apply the
+		mirror after set_discount_amount's check."""
+		_exempt.add(self.deposit)
+		cheap = self._item(f"_Test 394 Hundred {self.tag}", 100)
+		si = self._invoice([(cheap, 1), (self.deposit, 1)], discount_amount=9)
+
+		credit = self._credit(si, keep={self.deposit})
+		credit.insert(ignore_permissions=True)
+
+		self.assertEqual(flt(credit.discount_amount), 0)
+		self.assertEqual(flt(credit.grand_total), -DEPOSIT_RATE)
+
+	def test_an_untraced_deposit_row_still_refunds_in_full_when_a_product_carries(self):
+		"""N2: the jar row is not linked to its original; the product carries the copied
+		discount, so 2 jars at R7 refund 14. Mutation: spread as upstream for a return."""
+		_exempt.add(self.deposit)
+		si = self._invoice([(self.product, 2), (self.deposit, 2)], discount_amount=9)
+
+		credit = self._credit(si, unlink={self.deposit})
+		credit.insert(ignore_permissions=True)
+
+		deposit = self._row(credit, self.deposit)
+		self.assertEqual(flt(deposit.distributed_discount_amount), 0)
+		self.assertEqual(flt(deposit.net_amount), -2 * DEPOSIT_RATE)
+
+	def test_an_untraced_deposits_only_return_is_refused_on_desk_and_logged_at_the_till(self):
+		"""N2: untraced jars alone cannot keep the copied discount off: Desk refuses with
+		the reason code; a till return books and logs. Mutation: never refuse a return
+		(the jars refund 5 instead of 14, silently)."""
+		_exempt.add(self.deposit)
+		si = self._invoice([(self.product, 2), (self.deposit, 2)], discount_amount=9)
+
+		credit = self._credit(si, keep={self.deposit}, unlink={self.deposit})
+		with self.assertRaises(DiscountNotMovableError) as refused:
+			credit.insert(ignore_permissions=True)
+		self.assertEqual(refused.exception.reason, "larger")
+
+		till = self._credit(si, keep={self.deposit}, unlink={self.deposit})
+		till.is_pos = 1
+		till._action = "submit"
+		till.calculate_taxes_and_totals()
+		self.assertEqual(self._pending_titles(), [DEPOSIT_UNDER_CREDIT_LOG])
+		self.assertIn("over-stated", self._pending_logs()[0].args[2])
+
+	def test_a_line_discount_log_states_the_discount_and_never_a_negative_figure(self):
+		"""N5. With a price list rate, the log states the discount exactly (2 jars at 7 less
+		0.70 each: 1.40). With an empty price list rate ERPNext's calculate_item_rate removes
+		the row's discount first, so nothing is logged and no negative figure can be
+		written. The fallback for an empty price list rate is therefore protective only:
+		ERPNext never lets such a row reach the log. Mutation: drop the line-discount log
+		(nothing registered)."""
+		_exempt.add(self.deposit)
+		doc = self._doc("Sales Invoice", [(self.product, 1), (self.deposit, 2)], is_pos=1)
+		doc.run_method("set_missing_values")
+		self._row(doc, self.deposit).discount_amount = 0.7
+		self._row(doc, self.deposit).rate = DEPOSIT_RATE - 0.7
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
+		self.assertIn(
+			f"discounted by {fmt_money(1.4, currency=doc.currency)}", self._pending_logs()[0].args[2]
+		)
+		self._drop_pending_logs()
+
+		bare = self._doc("Sales Invoice", [(self.product, 1), (self.deposit, 2)], is_pos=1)
+		bare.run_method("set_missing_values")
+		row = self._row(bare, self.deposit)
+		row.price_list_rate = 0
+		row.discount_amount = 0.7
+		row.rate = DEPOSIT_RATE - 0.7
+		bare._action = "submit"
+		bare.calculate_taxes_and_totals()
+		self.assertEqual(flt(row.discount_amount), 0, "ERPNext removes a discount with no price list rate")
+		self.assertEqual(self._pending_titles(), [])
+
+	def test_a_discount_typed_onto_a_credit_note_for_an_undiscounted_deposit_invoice_is_refused(self):
+		"""N6. Mutation: zero it silently (or let it land on the jars)."""
+		_exempt.add(self.deposit)
+		si = self._invoice([(self.product, 2), (self.deposit, 2)])
+
+		credit = self._credit(si)
+		credit.discount_amount = -3
+		with self.assertRaises(ReturnDiscountError):
+			credit.insert(ignore_permissions=True)
+
+	def test_a_partial_credit_notes_rounding_remainder_sits_on_one_product(self):
+		"""N1: two products and the jars, half of each product back. Each row's half-share
+		rounds to cents on its own; what that leaves over goes on the largest product row,
+		so the credit note gives back exactly the original's net discount times the share
+		returned, and the jars none. Mutation: drop the remainder (the halves' rounding
+		drifts the total by a cent)."""
+		_exempt.add(self.deposit)
+		for discount in (5.02, 7.31, 9.99):
+			with self.subTest(discount=discount):
+				si = self._invoice(
+					[(self.product, 2), (self.other, 2), (self.deposit, 2)],
+					discount_amount=discount,
+					taxes=self._tax_rows(),
+				)
+				original = sum(flt(row.distributed_discount_amount) for row in si.items)
+				credit = self._credit(si, qty={self.product: -1, self.other: -1, self.deposit: -1})
+				credit.insert(ignore_permissions=True)
+
+				returned = sum(flt(row.distributed_discount_amount) for row in credit.items)
+				self.assertEqual(flt(returned, 2), flt(-original / 2, 2))
+				self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
+				frappe.delete_doc("Sales Invoice", credit.name, force=True, ignore_permissions=True)

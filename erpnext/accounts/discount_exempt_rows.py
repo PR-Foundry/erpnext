@@ -57,11 +57,15 @@ mode is ``SAME_TAX`` (the framework#394 behaviour):
   sale cannot be refused, so it is booked as ``SAME_TAX`` and logged once
   (``REFUSED_DISCOUNT_TAKEN_LOG`` when nothing is short).
 
-A return (``is_return`` with ``return_against``) reverses its original as booked, whatever
-the mode is now, and is never refused: a return traced row by row takes each original
-row's share pro rata to the quantity returned, and its discount is their sum
-(``mirrored_return_shares``); one with an untraced row exempts the rows whose original
-took no share and moves as ``MOVE_VAT``.
+A return (``is_return`` with ``return_against``) of an invoice with no registered exempt row
+is left exactly to upstream. A credit note for a deposit invoice with a discount, traced row
+by row, reverses it as booked whatever the mode is now and is never refused
+(``return_mirror``): its discount is the original's scaled to the share returned (exactly
+``-D`` on a full return), each row taking its original row's share pro rata to the quantity
+returned. One with an untraced row exempts the rows whose original took no share and moves as
+``MOVE_VAT``; where even that cannot keep the deposits whole, a save is refused and a till
+return booked and logged, as a sale is. A discount typed onto a credit note for a deposit
+invoice that carried none is refused (``ReturnDiscountError``).
 
 With no hook registered, or no exempt row on the document, nothing changes.
 """
@@ -170,11 +174,10 @@ def is_traced_return(doc) -> bool:
 def order_discount_exemptions(doc, items) -> tuple[set[int], str]:
 	"""``(id() of the exempt rows, mode)`` for spreading ``doc``'s order discount (framework#395).
 
-	A return whose rows cannot all be traced (see ``mirrored_return_shares``) exempts the
-	rows whose original took no share and is planned as ``MOVE_VAT`` whatever the mode now
-	says (a return copies its original's composition, so the move reproduces the original
-	allocation); the caller never refuses a return. Otherwise, under ``SHARE`` nothing is
-	exempt from the order discount.
+	A return whose rows cannot all be traced (see ``return_mirror``) exempts the rows whose
+	original took no share and is planned as ``MOVE_VAT`` whatever the mode now says (a
+	return copies its original's composition, so the move reproduces the original
+	allocation). Otherwise, under ``SHARE`` nothing is exempt from the order discount.
 	"""
 	mode = discount_mode(doc.get("company"))
 	mirrored = _mirrored_return_rows(doc, items)
@@ -186,38 +189,104 @@ def order_discount_exemptions(doc, items) -> tuple[set[int], str]:
 	return {id(item) for item in items if item.item_code in codes}, mode
 
 
-def mirrored_return_shares(doc, items) -> dict[int, float] | None:
-	"""For a return whose every row is traced: each row's share of the discount, as booked.
+class ReturnDiscountError(frappe.ValidationError):
+	"""A discount typed onto a credit note whose deposit invoice carried none."""
 
-	framework#395 I1. A credit note reverses what its original booked per row, whatever the
-	Company's mode is now: row i takes ``original share x returned qty / original qty``
-	(negative, as the qty is). The return's discount is then the sum of those shares, so a
-	credit note for deposits only, whose original rows took no share, carries no discount.
-	None when ``doc`` is not a return, or a row is not linked to an original row.
+
+class ReturnMirror(NamedTuple):
+	"""How a traced credit note gives back its invoice's discount (framework#395 I1, N1).
+
+	``discount`` is the original's discount scaled by the share of it returned (exactly
+	``-D`` on a full return); ``targets`` is each row's net share of it, in cents, keyed
+	by ``id()`` of the row.
 	"""
-	if not is_traced_return(doc) or not items:
+
+	discount: float
+	targets: dict
+
+
+def return_original(doc) -> frappe._dict | None:
+	"""The original of a traced return, with whether it carries a registered exempt row.
+
+	None when ``doc`` is not a return this module can trace. Request-cached per original.
+	"""
+	if not is_traced_return(doc):
 		return None
-	field, child_doctype = RETURN_SOURCE[doc.doctype]
+	return _return_original(doc.doctype, doc.return_against)
+
+
+@request_cache
+def _return_original(doctype: str, name: str) -> frappe._dict | None:
+	_field, child_doctype = RETURN_SOURCE[doctype]
+	original = frappe.db.get_value(doctype, name, ["discount_amount", "apply_discount_on"], as_dict=True)
+	if not original:
+		return None
+	rows = frappe.get_all(
+		child_doctype,
+		filters={"parent": name, "parenttype": doctype},
+		fields=["name", "item_code", "qty", "distributed_discount_amount", "item_tax_rate", "net_amount"],
+	)
+	original.rows = {row.name: row for row in rows}
+	original.has_exempt_row = bool(exempt_item_codes(row.item_code for row in rows))
+	return original
+
+
+def return_mirror(doc, items, factor_of, precision: int) -> ReturnMirror | None:
+	"""The mirror for a credit note traced row by row to an invoice with a deposit and a discount.
+
+	framework#395 N1. Only then: every other return is left exactly to upstream. The
+	return's discount is the original's ``D`` scaled by the gross share of it the returned
+	rows carried (``factor_of(row)`` is a row's gross factor, 1 under a Net Total
+	discount), so a full return is ``-D`` exactly, never rebuilt from rounded shares. The
+	mirror only places it: each row's net target is its original row's share pro rata to
+	the quantity returned, in cents; the rounding remainder against the original's net
+	reduction times the same fraction goes on the largest row of a non-exempt item, so a
+	deposit row takes exactly its own share (0 when the original's took none) and a full
+	return reproduces the original row for row.
+	"""
+	original = return_original(doc)
+	if not original or not original.has_exempt_row or not flt(original.discount_amount):
+		return None
+	field, _child = RETURN_SOURCE[doc.doctype]
 	names = [item.get(field) for item in items]
-	if not all(names):
+	if not items or not all(names) or any(name not in original.rows for name in names):
 		return None
-	source = {
-		row.name: row
-		for row in frappe.get_all(
-			child_doctype,
-			filters={"name": ["in", list(set(names))]},
-			fields=["name", "qty", "distributed_discount_amount"],
-		)
-	}
-	if len(source) != len(set(names)):
+
+	def gross(row, share):
+		factor = factor_of(row)
+		return share * (factor if factor is not None else 1.0)
+
+	gross_original = sum(gross(row, flt(row.distributed_discount_amount)) for row in original.rows.values())
+	if not gross_original:
 		return None
 	shares = {}
 	for item, name in zip(items, names, strict=True):
-		row = source[name]
+		source = original.rows[name]
 		shares[id(item)] = (
-			flt(row.distributed_discount_amount) * flt(item.qty) / flt(row.qty) if flt(row.qty) else 0.0
+			flt(source.distributed_discount_amount) * flt(item.qty) / flt(source.qty)
+			if flt(source.qty)
+			else 0.0
 		)
-	return shares
+	gross_returned = sum(gross(item, shares[id(item)]) for item in items)
+	fraction = gross_returned / gross_original  # exactly -1.0 on a full return
+	discount = flt(flt(original.discount_amount) * fraction, precision)
+	targets = {key: flt(value, precision) for key, value in shares.items()}
+	if not discount:
+		return ReturnMirror(discount, {key: 0.0 for key in targets})
+	# The net the returned rows give back is the original's net reduction times the same
+	# fraction; what rounding each row to cents leaves over sits on the largest row of a
+	# non-exempt item (0 on a full return).
+	net_original = sum(flt(row.distributed_discount_amount) for row in original.rows.values())
+	# Round the total once, then place the difference in whole cents (rounding the
+	# difference instead can land a half cent the other way).
+	remainder = flt(flt(net_original * fraction, precision) - sum(targets.values()), precision)
+	if remainder:
+		codes = exempt_item_codes(item.item_code for item in items)
+		carriers = [item for item in items if item.item_code not in codes and targets[id(item)]]
+		if carriers:
+			largest = max(carriers, key=lambda item: abs(flt(item.net_amount)))
+			targets[id(largest)] = flt(targets[id(largest)] + remainder, precision)
+	return ReturnMirror(discount, targets)
 
 
 def cross_rate_allowed(doc) -> bool:
