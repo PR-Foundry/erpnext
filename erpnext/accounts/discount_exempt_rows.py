@@ -24,9 +24,29 @@ exempt (any iterable). A row whose item is exempt:
   upstream's and the cent goes to Round Off.) Where the move is impossible (no other
   row with that tax, or a discount larger than those rows), the save is refused with
   ``DiscountNotMovableError``. A point-of-sale invoice, already paid at the till, is
-  spread as upstream and, at submit, logged under ``DEPOSIT_UNDER_CREDIT_LOG`` with the
-  amount the deposits account is short;
+  spread as upstream and, once its submit has committed, logged once under
+  ``DEPOSIT_UNDER_CREDIT_LOG`` with the amount the deposits account is short and the
+  Journal Entry that corrects it (a till that knows the company's mode refuses such a
+  discount before payment, so this is the residual);
 - does not count towards a Transaction Pricing Rule's minimum quantity or amount.
+
+How an order discount treats exempt rows is a per-company choice (PR-Foundry/framework#395),
+read through a second hook, since VAT rules for deposits differ per client:
+
+        erpnext_discount_exempt_mode = ["my_app.module.discount_mode"]
+
+The function receives a Company name and returns one of ``MODES``. With no answer, the
+mode is ``SAME_TAX`` (the framework#394 behaviour):
+
+- ``SAME_TAX``: the exempt rows' share moves only onto rows with the same tax treatment;
+  where it cannot, a save is refused and a paid till sale is spread as upstream and logged.
+- ``MOVE_VAT``: as ``SAME_TAX``, and a share that has no same-tax row to go to moves onto
+  the other rows of any tax rate, weighted so the grand total stays upstream's. Net total
+  and VAT move between rates; only for a client whose accountant agrees.
+- ``SHARE``: exempt rows take their upstream share of an order discount (they still get no
+  Pricing Rule). Nothing is refused or logged.
+- ``REFUSE``: a save carrying an order discount and an exempt row is refused. A paid till
+  sale cannot be refused, so it is booked as ``SAME_TAX``.
 
 A return (``is_return`` with ``return_against``) mirrors its original: a row is exempt
 exactly when the original row it returns took no share of the original's discount, so
@@ -36,11 +56,27 @@ allocation.
 With no hook registered, or no exempt row on the document, nothing changes.
 """
 
+from typing import NamedTuple
+
 import frappe
+from frappe import _
 from frappe.utils import flt
 from frappe.utils.caching import request_cache
 
 HOOK = "erpnext_discount_exempt_items"
+MODE_HOOK = "erpnext_discount_exempt_mode"
+
+# PR-Foundry/framework#395: how an order discount treats exempt rows, per company.
+SAME_TAX = "same_tax"
+MOVE_VAT = "move_vat"
+SHARE = "share"
+REFUSE = "refuse"
+MODES = (SAME_TAX, MOVE_VAT, SHARE, REFUSE)
+
+# Why a plan refuses an order discount (``DiscountPlan.refusal``).
+NO_SAME_TAX = "no_same_tax"
+LARGER = "larger"
+BY_SETTING = "setting"
 
 # The Error Log a paid till sale writes when its deposit share could not move: the
 # morning check and an accountant search for this title.
@@ -80,13 +116,121 @@ def is_exempt_item(item_code) -> bool:
 	return bool(item_code) and item_code in exempt_item_codes([item_code])
 
 
-def exempt_rows(doc, items) -> set[int]:
-	"""``id()`` of the rows of ``items`` that take no share of ``doc``'s order discount."""
+def order_discount_exemptions(doc, items) -> tuple[set[int], str]:
+	"""``(id() of the exempt rows, mode)`` for spreading ``doc``'s order discount (framework#395).
+
+	A return that can be traced to its original mirrors it whatever the mode now says,
+	so a credit note reverses the allocation its invoice was actually booked with; it is
+	moved as ``MOVE_VAT`` when the company is in that mode, else as ``SAME_TAX`` (a return
+	is never refused by ``REFUSE``: the discount was the original's). Otherwise, under
+	``SHARE`` nothing is exempt from the order discount.
+	"""
+	mode = discount_mode(doc.get("company"))
 	mirrored = _mirrored_return_rows(doc, items)
 	if mirrored is not None:
-		return mirrored
+		return mirrored, (MOVE_VAT if mode == MOVE_VAT else SAME_TAX)
+	if mode == SHARE:
+		return set(), mode
 	codes = exempt_item_codes(item.item_code for item in items)
-	return {id(item) for item in items if item.item_code in codes}
+	return {id(item) for item in items if item.item_code in codes}, mode
+
+
+def deposit_under_credit_message(doc, exempt_rows, items, reason: str) -> str:
+	"""What an accountant needs to correct a till sale whose deposits carried a discount share.
+
+	The amount is given in the document's currency and, when it differs, the company's (a
+	Journal Entry posts in company currency). The accounts are named: the deposit rows'
+	income account is credited too little; what was credited instead is the additional
+	discount account when discount accounting is on, else the products' income account,
+	where ERPNext books a spread order discount. A credit note works the other way round
+	(framework#395 L1).
+	"""
+	from frappe.utils import fmt_money
+
+	import erpnext
+
+	short = sum(flt(row.distributed_discount_amount) for row in exempt_rows)
+	company_currency = erpnext.get_company_currency(doc.company)
+	base_short = flt(abs(short) * flt(doc.get("conversion_rate") or 1), doc.precision("base_net_total"))
+	amount = fmt_money(abs(short), currency=doc.currency)
+	base_amount = fmt_money(base_short, currency=company_currency)
+	if doc.currency != company_currency:
+		amount = f"{amount} ({base_amount} in {company_currency})"
+
+	exempt_ids = {id(row) for row in exempt_rows}
+	deposit_accounts = ", ".join(sorted({row.income_account for row in exempt_rows if row.income_account}))
+	deposit_accounts = deposit_accounts or _("the deposits account")
+	discount_account = doc.get("additional_discount_account") if _discount_accounting() else None
+	if discount_account:
+		other = _("the discount account {0}").format(discount_account)
+	else:
+		product_accounts = ", ".join(
+			sorted({row.income_account for row in items if id(row) not in exempt_ids and row.income_account})
+		)
+		other = (
+			_("the products' income account {0}").format(product_accounts)
+			if product_accounts
+			else _("the account the products' income was booked to")
+		)
+
+	head = f"{doc.doctype} {doc.name} (company {doc.company}, {doc.get('posting_date')}): "
+	booked = _(
+		"The order discount of {0} was booked as upstream ERPNext does, so the deposit lines carry part of it."
+	).format(fmt_money(doc.discount_amount, currency=doc.currency))
+	if short < 0:
+		# A credit note: its deposit rows took a (negative) share, so the deposits account
+		# is debited less than the deposits it gives back.
+		state = _(
+			"the deposits account is over-stated by {0}: this credit note debits it less than the deposits it returns."
+		).format(amount)
+		todo = _("post a Journal Entry debiting {0} {1} and crediting {2} {1}").format(
+			deposit_accounts, base_amount, other
+		)
+	else:
+		state = _("the deposits account is under-credited by {0}.").format(amount)
+		todo = _("post a Journal Entry crediting {0} {1} and debiting {2} {1}").format(
+			deposit_accounts, base_amount, other
+		)
+	return (
+		f"{head}{state} {reason} {booked}\n\n"
+		+ _(
+			"What to do: {0}. To stop it recurring, give the deposit item the same tax as the products, or choose another Order discount on deposits on the Company."
+		).format(todo)
+		+ " PR-Foundry/framework#394, #395."
+	)
+
+
+def _discount_accounting() -> bool:
+	from frappe.utils import cint
+
+	return bool(cint(frappe.get_single_value("Selling Settings", "enable_discount_accounting")))
+
+
+def log_deposit_under_credit(doctype: str, name: str, message: str) -> None:
+	"""Write the under-credit log for a booked till sale, once (framework#395 L2).
+
+	Runs after the submit commits. A submit undone later by a savepoint rollback leaves
+	nothing booked, and a pos retry of a sale already logged finds the log: neither writes.
+	"""
+	if frappe.db.get_value(doctype, name, "docstatus") != 1:
+		return
+	if frappe.get_all(
+		"Error Log",
+		filters={
+			"method": DEPOSIT_UNDER_CREDIT_LOG,
+			"reference_doctype": doctype,
+			"reference_name": name,
+		},
+		limit=1,
+		pluck="name",
+	):
+		return
+	frappe.log_error(
+		title=DEPOSIT_UNDER_CREDIT_LOG,
+		message=message,
+		reference_doctype=doctype,
+		reference_name=name,
+	)
 
 
 def _mirrored_return_rows(doc, items) -> set[int] | None:
@@ -134,3 +278,138 @@ def non_exempt_qty_and_total(doc) -> tuple[float, float]:
 		return doc.total_qty, doc.total
 	kept = [item for item in items if item.item_code not in codes]
 	return sum(flt(item.qty) for item in kept), sum(flt(item.amount) for item in kept)
+
+
+def discount_mode(company: str | None) -> str:
+	"""The company's order-discount mode for exempt rows (framework#395); ``SAME_TAX`` by default.
+
+	An answer outside ``MODES`` falls back to ``SAME_TAX``, the mode that never under-credits
+	silently on Desk.
+	"""
+	return _discount_mode(company or "")
+
+
+@request_cache
+def _discount_mode(company: str) -> str:
+	for path in frappe.get_hooks(MODE_HOOK):
+		mode = frappe.get_attr(path)(company)
+		if mode:
+			return mode if mode in MODES else SAME_TAX
+	return SAME_TAX
+
+
+def tax_treatment(taxes, rate_for) -> tuple[tuple, float | None]:
+	"""A row's tax treatment: ``(key, gross factor)`` (framework#394, #395).
+
+	``key`` is the rate each net-based tax row applies to the row; rows with equal keys are
+	taxed alike, so a discount can move between them without changing any tax. ``Actual``
+	and ``On Item Quantity`` rows are left out: neither depends on a row's net.
+
+	``factor`` is what one unit of the row's net adds to the grand total (1 + its rates),
+	used to move a share across tax rates without changing the grand total. None when a
+	net-based tax row is not ``On Net Total`` (a compounding row makes the factor depend
+	on other rows), so no move across rates is attempted.
+
+	``rate_for(tax)`` returns the rate the tax row applies to this row.
+	"""
+	from erpnext.stock.get_item_details import NOT_APPLICABLE_TAX
+
+	key = []
+	factor = 1.0
+	linear = True
+	for tax in taxes or []:
+		if tax.get("charge_type") in ("Actual", "On Item Quantity"):
+			continue
+		rate = rate_for(tax)
+		key.append((tax.get("idx"), rate))
+		if tax.get("charge_type") != "On Net Total":
+			linear = False
+			continue
+		if rate != NOT_APPLICABLE_TAX:
+			sign = -1 if tax.get("add_deduct_tax") == "Deduct" else 1
+			factor += sign * flt(rate) / 100
+	return tuple(key), (factor if linear else None)
+
+
+class DiscountRow(NamedTuple):
+	key: tuple
+	net: float
+	exempt: bool
+	factor: float | None
+
+
+class DiscountPlan(NamedTuple):
+	"""How an order discount is spread: per-row ``weights`` on upstream's share (None:
+	upstream as is) and the ``refusal`` reason, if the mode refuses this discount.
+
+	When ``refusal`` is set and refusing is impossible (a paid till sale), ``weights`` is
+	the booking to use instead.
+	"""
+
+	weights: list[float] | None
+	refusal: str | None
+
+
+def plan_discount(rows: list[DiscountRow], discount: float, total: float, mode: str) -> DiscountPlan:
+	"""Spread an order discount ``discount`` over ``rows`` without the exempt ones (pure).
+
+	PR-Foundry fork patch (framework#394, #395). Upstream gives row i the share
+	``discount * net_i / total``; the plan returns a multiplier per row on that share.
+	Within a tax treatment the exempt rows' share moves onto the treatment's other rows,
+	so each treatment's discounted net, every tax and the grand total stay upstream's.
+	Under ``MOVE_VAT`` a share with nowhere to go in its own treatment moves onto every
+	other row, weighted by gross so the grand total stays upstream's. Used by
+	``calculate_taxes_and_totals`` and by a till's pre-check, so both decide alike.
+	"""
+	if not discount or not total or not any(row.exempt for row in rows) or mode == SHARE:
+		return DiscountPlan(None, None)
+	same_tax = _plan(rows, discount, total, allow_cross_rate=mode == MOVE_VAT)
+	if mode == REFUSE:
+		return DiscountPlan(same_tax.weights, BY_SETTING)
+	return same_tax
+
+
+def _plan(rows, discount, total, allow_cross_rate) -> DiscountPlan:
+	groups = {}
+	for i, row in enumerate(rows):
+		groups.setdefault(row.key, []).append(i)
+
+	weights = [1.0] * len(rows)
+	orphans = []
+	for members in groups.values():
+		exempt = [i for i in members if rows[i].exempt]
+		if not exempt:
+			continue
+		carriers = [i for i in members if not rows[i].exempt]
+		group_net = sum(flt(rows[i].net) for i in members)
+		carried_net = sum(flt(rows[i].net) for i in carriers)
+		group_discount = flt(discount) * group_net / total
+		for i in exempt:
+			weights[i] = 0.0
+		if carried_net and carried_net * group_net >= 0 and abs(group_discount) <= abs(carried_net):
+			for i in carriers:
+				weights[i] = group_net / carried_net
+			continue
+		if not allow_cross_rate:
+			reason = NO_SAME_TAX if not carriers and len(groups) > 1 else LARGER
+			return DiscountPlan(None, reason)
+		orphans.extend(exempt)
+
+	if orphans:
+		carriers = [i for i, row in enumerate(rows) if not row.exempt]
+		if not carriers:
+			return DiscountPlan(None, LARGER)
+		if any(rows[i].factor is None for i in orphans + carriers):
+			return DiscountPlan(None, NO_SAME_TAX)
+		moved = sum(flt(rows[i].net) * rows[i].factor for i in orphans)
+		carried = sum(flt(rows[i].net) * rows[i].factor for i in carriers)
+		if not carried:
+			return DiscountPlan(None, LARGER)
+		# The same multiplier on every carrier keeps the gross reduction, so the grand
+		# total, exactly upstream's: sum(net_c * f_c) * delta == sum(net_o * f_o).
+		delta = moved / carried
+		for i in carriers:
+			weights[i] += delta
+			if weights[i] < 0 or abs(flt(discount) * weights[i] / total) > 1:
+				return DiscountPlan(None, LARGER)
+	return DiscountPlan(weights, None)
