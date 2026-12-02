@@ -965,29 +965,22 @@ class calculate_taxes_and_totals:
 				self.discount_amount_applied = True
 				return
 
-			# PR-Foundry fork patch (framework#394): exempt rows take no share; the
-			# others carry the whole discount over their own part of the base. The
-			# discount itself (and so every total) is unchanged.
 			total_for_discount_amount = self.get_total_for_discount_amount()
-			exempt = self.discount_exempt_rows()
-			if exempt:
-				share = self.discountable_share(exempt)
-				if share and abs(flt(self.doc.discount_amount)) <= abs(total_for_discount_amount * share):
-					total_for_discount_amount *= share
-				else:
-					# The other rows cannot carry it without going below zero:
-					# spread it as upstream does.
-					exempt = set()
+			# PR-Foundry fork patch (framework#394): per-row weights that keep the
+			# discount off exempt rows (deposits). None: no exempt row, upstream as is.
+			weights = self.discount_row_weights(total_for_discount_amount)
 			net_total = 0
 			expected_net_total = 0
 
 			if total_for_discount_amount:
 				# calculate item amount after Discount Amount
 				for item in self._items:
-					if id(item) in exempt:
+					weight = 1 if weights is None else weights[id(item)]
+					if not weight:
+						item.distributed_discount_amount = 0
 						continue
 					distributed_amount = (
-						flt(self.doc.discount_amount) * item.net_amount / total_for_discount_amount
+						flt(self.doc.discount_amount) * item.net_amount * weight / total_for_discount_amount
 					)
 
 					adjusted_net_amount = item.net_amount - distributed_amount
@@ -1024,23 +1017,85 @@ class calculate_taxes_and_totals:
 		else:
 			self.doc.base_discount_amount = 0
 
-	def discount_exempt_rows(self) -> set[int]:
-		"""``id()`` of the rows an app exempts from order discounts (framework#394)."""
-		from erpnext.accounts.discount_exempt_rows import exempt_item_codes
+	def discount_row_weights(self, total_for_discount_amount):
+		"""Per-row multipliers on upstream's share of an order discount (framework#394).
 
-		codes = exempt_item_codes(item.item_code for item in self._items)
-		return {id(item) for item in self._items if item.item_code in codes}
+		PR-Foundry fork patch. Upstream gives row i the share D * net_i / T. Rows are
+		grouped by tax treatment (the rate every non-Actual tax row applies to them);
+		within a group, the exempt rows' share is moved onto the group's other rows.
+		Each group's discounted net is then exactly upstream's, so its taxes, the
+		grand total and the rounding are too. Exempt rows get weight 0.
 
-	def discountable_share(self, exempt: set[int]) -> float:
-		"""The non-exempt rows' share of the net total (framework#394).
-
-		The discount base (net total, or grand total less actual taxes) is scaled by
-		it, the same pro rata ERPNext already spreads the discount by.
+		Returns None when no row is exempt. When a group has exempt rows but cannot
+		carry their share (no other row with that tax treatment, or less value than
+		its discount), the move cannot keep the totals exact: see
+		``_discount_not_movable``.
 		"""
-		if not self.doc.net_total:
-			return 0
-		exempt_net = sum(flt(item.net_amount) for item in self._items if id(item) in exempt)
-		return (flt(self.doc.net_total) - exempt_net) / flt(self.doc.net_total)
+		from erpnext.accounts.discount_exempt_rows import exempt_rows
+
+		exempt = exempt_rows(self.doc, self._items)
+		if not exempt or not total_for_discount_amount:
+			return None
+
+		groups = {}
+		for item in self._items:
+			groups.setdefault(self._tax_treatment(item), []).append(item)
+
+		weights = {}
+		for rows in groups.values():
+			group_net = sum(flt(item.net_amount) for item in rows)
+			carriers = [item for item in rows if id(item) not in exempt]
+			carried_net = sum(flt(item.net_amount) for item in carriers)
+			if len(carriers) == len(rows):
+				weights.update((id(item), 1) for item in rows)
+				continue
+			group_discount = flt(self.doc.discount_amount) * group_net / total_for_discount_amount
+			if not carried_net or carried_net * group_net < 0 or abs(group_discount) > abs(carried_net):
+				if not carriers and len(groups) > 1:
+					message = _(
+						"This discount cannot be kept off the deposit lines: no product on this document has the same tax as they do."
+					)
+				else:
+					message = _("This discount is larger than the products it applies to.")
+				return self._discount_not_movable(message)
+			weights.update((id(item), 0) for item in rows if id(item) in exempt)
+			weights.update((id(item), group_net / carried_net) for item in carriers)
+		return weights
+
+	def _tax_treatment(self, item) -> tuple:
+		"""The rate each non-Actual tax row applies to ``item`` (framework#394)."""
+		item_tax_map = self._load_item_tax_rate(item.item_tax_rate)
+		return tuple(
+			(tax.idx, self._get_tax_rate(tax, item_tax_map))
+			for tax in self.doc.get("taxes") or []
+			if tax.charge_type != "Actual"
+		)
+
+	def _discount_not_movable(self, message):
+		"""Refuse the discount, or, where a refusal is impossible, spread it as upstream.
+
+		PR-Foundry fork patch (framework#394). A refusal is impossible for a point-of-sale
+		invoice (``is_pos``): the till has already taken the money, and refusing the
+		booking strands a paid sale. There the discount is spread as upstream (exempt
+		rows included, every total exact) and an Error Log names the document. Only a
+		save or submit refuses (``_action``, as upstream's own discount check); a
+		mapping or preview spreads as upstream and the save then refuses.
+		"""
+		if self.doc.get("is_pos"):
+			if self.doc.get("_action") and not self.doc.flags.get("discount_not_movable_logged"):
+				self.doc.flags.discount_not_movable_logged = True
+				frappe.log_error(
+					title="Order discount spread onto deposit lines",
+					message=f"{self.doc.doctype} {self.doc.name}: {message} The discount of "
+					f"{self.doc.discount_amount} was spread as upstream ERPNext does, so the "
+					"deposit lines carry part of it. (PR-Foundry/framework#394)",
+					reference_doctype=self.doc.doctype,
+					reference_name=self.doc.name,
+				)
+			return None
+		if self.doc.get("_action"):
+			frappe.throw(message, title=_("Discount not applied"))
+		return None
 
 	def get_total_for_discount_amount(self):
 		doc = self.doc

@@ -580,7 +580,11 @@ def apply_pricing_rule_on_transaction(doc):
 	applied_rules = []
 
 	if pricing_rules:
-		pricing_rules = filter_pricing_rules_for_qty_amount(doc.total_qty, doc.total, pricing_rules)
+		# PR-Foundry fork patch (framework#394): exempt rows (deposits) do not count
+		# towards a Transaction rule's minimum quantity or amount.
+		from erpnext.accounts.discount_exempt_rows import non_exempt_qty_and_total
+
+		pricing_rules = filter_pricing_rules_for_qty_amount(*non_exempt_qty_and_total(doc), pricing_rules)
 		pricing_rules = filter_pricing_rule_based_on_condition(pricing_rules, doc)
 
 		if not pricing_rules:
