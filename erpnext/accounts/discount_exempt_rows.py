@@ -256,6 +256,11 @@ def return_mirror(doc, items, factor_of, precision: int) -> ReturnMirror | None:
 	  between the notes' own totals and the original's therefore land on the final note
 	  (at most two per earlier note): the rows win, the total stays exact. No gross
 	  fraction ``D x F`` is needed, so none can drift a cent (S2).
+	- **Known residual, accepted** (re-review 4): that final-note Round Off, and a row a
+	  cent short when a discount of a few cents runs out early (below). Against upstream
+	  on the same basket and split it is equal or better in distribution (the same
+	  maximum, a lower mean), and far better than what upstream really does with an
+	  amount discount: every credit note copies the whole ``-D``.
 	- **Never beyond what is left, never positive.** ``remaining`` is
 	  ``-D - (the earlier notes' discounts)``. With nothing left (an earlier note, say
 	  one made before this code, already took the whole discount, S5) the note takes

@@ -924,6 +924,12 @@ class calculate_taxes_and_totals:
 		if self._mirror is not None:
 			self.doc.additional_discount_percentage = 0
 			self.doc.discount_amount = self._mirror.discount
+			if not flt(self._mirror.discount):
+				# With no discount upstream never re-spreads, so the rows would keep the
+				# shares the return mapping copied, and later notes would count them as given
+				# back (framework#395 re-review 4, T2).
+				for item in self._items:
+					item.distributed_discount_amount = 0
 
 		discount_amount = self.doc.discount_amount or 0
 		grand_total = self.doc.grand_total
@@ -1158,21 +1164,26 @@ class calculate_taxes_and_totals:
 		"""Settle a mirrored credit note's discount on what its rows give back (framework#395 S1).
 
 		The rows carry their own cumulative shares (``return_mirror``). Unless the note is
-		the final one, its discount becomes the gross those rows take off (the grand total
-		before the discount less the taxes' total after it), so ERPNext pins nothing to
-		Round Off; never beyond what is left of the original's discount, never above 0.
-		The final note keeps ``-D`` less the earlier notes, so the notes sum to exactly
-		``-D``. The rows' nets are already discounted, so recalculating keeps them.
+		the final one, its discount becomes what those rows take off, so ERPNext pins
+		nothing to Round Off: under a Grand Total discount with taxes, the gross (the grand
+		total before the discount less the taxes' total after it); under a Net Total
+		discount, or with no taxes, the sum of the rows' shares, which is also what
+		discount accounting books (re-review 4, T1). Never beyond what is left of the
+		original's discount, never above 0. The final note keeps ``-D`` less the earlier
+		notes, so the notes sum to exactly ``-D``; the cents tax rounding leaves between
+		the notes' own totals and the original's land there, a known residual accepted
+		against upstream (see ``return_mirror``). The rows' nets are already discounted,
+		so recalculating keeps them.
 		"""
 		mirror = getattr(self, "_mirror", None)
 		if mirror is None or mirror.final or not flt(self.doc.discount_amount):
 			return
 		precision = self.doc.precision("discount_amount")
-		if self.doc.get("taxes"):
+		if self.doc.apply_discount_on == "Grand Total" and self.doc.get("taxes"):
 			given = flt(self.grand_total_for_distributing_discount - self.doc.taxes[-1].total, precision)
 		else:
 			given = flt(sum(flt(item.distributed_discount_amount) for item in self._items), precision)
-		# MUTATION: keep the provisional discount -> intermediate notes absorb cents; red.
+		# What the rows gave, held within what is left of the original's discount.
 		settled = min(max(given, mirror.remaining), 0.0)
 		if settled == flt(self.doc.discount_amount):
 			return
