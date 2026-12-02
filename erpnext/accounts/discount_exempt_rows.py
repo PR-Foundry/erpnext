@@ -17,10 +17,15 @@ exempt (any iterable). A row whose item is exempt:
 - gets no Pricing Rule (``get_pricing_rule_for_item`` treats it as if the document set
   ``ignore_pricing_rule``, for that row only);
 - takes no share of an order discount. ``calculate_taxes_and_totals`` moves the exempt
-  rows' share onto the other rows with the same tax treatment, so every tax, the grand
-  total and the rounding stay exactly upstream's. Where that is impossible (no other
-  row with that tax, or a discount larger than those rows), the save is refused; a
-  point-of-sale invoice, already paid at the till, is spread as upstream and logged;
+  rows' share onto the other rows with the same tax treatment, so each group's
+  discounted net, every tax, the grand total and the rounding stay upstream's. (The
+  per-row rounding loop may place a half-cent in a different group than upstream does,
+  which can move a tax total by 0.01 at a half-cent boundary; the grand total stays
+  upstream's and the cent goes to Round Off.) Where the move is impossible (no other
+  row with that tax, or a discount larger than those rows), the save is refused with
+  ``DiscountNotMovableError``. A point-of-sale invoice, already paid at the till, is
+  spread as upstream and, at submit, logged under ``DEPOSIT_UNDER_CREDIT_LOG`` with the
+  amount the deposits account is short;
 - does not count towards a Transaction Pricing Rule's minimum quantity or amount.
 
 A return (``is_return`` with ``return_against``) mirrors its original: a row is exempt
@@ -36,6 +41,15 @@ from frappe.utils import flt
 from frappe.utils.caching import request_cache
 
 HOOK = "erpnext_discount_exempt_items"
+
+# The Error Log a paid till sale writes when its deposit share could not move: the
+# morning check and an accountant search for this title.
+DEPOSIT_UNDER_CREDIT_LOG = "Deposit under-credited by an order discount"
+
+
+class DiscountNotMovableError(frappe.ValidationError):
+	"""An order discount that cannot be kept off the exempt rows without changing a total."""
+
 
 # The return row's link to the row it returns, per returnable doctype.
 RETURN_SOURCE = {

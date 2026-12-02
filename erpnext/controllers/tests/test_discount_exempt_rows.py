@@ -15,15 +15,15 @@ from unittest.mock import patch
 
 import frappe
 from frappe.tests import IntegrationTestCase
-from frappe.utils import add_days, flt, now, nowdate
+from frappe.utils import add_days, flt, fmt_money, now, nowdate
 
-from erpnext.accounts.discount_exempt_rows import HOOK
+from erpnext.accounts.discount_exempt_rows import DEPOSIT_UNDER_CREDIT_LOG, HOOK, DiscountNotMovableError
 
 SAVEPOINT = "erpnext_394_exempt_rows"
 PRODUCT_RATE = 45
 DEPOSIT_RATE = 7
 PROVIDER = "erpnext.controllers.tests.test_discount_exempt_rows.exempt_items"
-NOT_MOVABLE_LOG = "Order discount spread onto deposit lines"
+NOT_MOVABLE_LOG = DEPOSIT_UNDER_CREDIT_LOG
 
 _exempt = set()  # read by the provider below
 
@@ -435,6 +435,30 @@ class TestTaxPreserved(ExemptRowsTestCase):
 				self._assert_moved_exactly(upstream, doc)
 
 
+class TestPerQuantityTax(ExemptRowsTestCase):
+	def test_a_per_quantity_tax_does_not_split_the_tax_groups(self):
+		"""Mutation: key the groups on "On Item Quantity" taxes too (the deposit, charged a
+		different per-unit levy, lands alone in its group and the discount is refused,
+		though moving it changes no tax)."""
+		levy_free = self._tax_template("levy 0", 0)
+		self.deposit = self._taxed_item("Jar Deposit levy 0", DEPOSIT_RATE, levy_free)
+		upstream, doc = self._upstream_and_exempt(
+			[(self.product, 2), (self.deposit, 2)],
+			taxes=[
+				{
+					"charge_type": "On Item Quantity",
+					"account_head": self.tax_account,
+					"description": "Levy",
+					"rate": 1,
+				}
+			],
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+		)
+		self.assertEqual(flt(self._row(doc, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(flt(doc.grand_total), flt(upstream.grand_total))
+
+
 class TestNotMovable(ExemptRowsTestCase):
 	"""N3: when the other rows cannot carry the discount it is refused, never silently
 	put on the deposit; on a paid till sale, where refusing is impossible, it is logged."""
@@ -449,7 +473,7 @@ class TestNotMovable(ExemptRowsTestCase):
 		_exempt.add(self.deposit)
 		cheap = self._item(f"_Test 394 Cheap {self.tag}", 10)
 
-		with self.assertRaises(frappe.ValidationError) as refused:
+		with self.assertRaises(DiscountNotMovableError) as refused:
 			self._order(
 				[(cheap, 1), (self.deposit, 2)],
 				apply_discount_on="Grand Total",
@@ -458,7 +482,9 @@ class TestNotMovable(ExemptRowsTestCase):
 		self.assertIn("larger than the products", str(refused.exception))
 
 	def test_a_paid_pos_discount_larger_than_the_products_is_spread_as_upstream_and_logged(self):
-		"""Mutations: refuse it (a paid till sale strands); spread it without a log."""
+		"""Mutations: refuse it (a paid till sale strands); spread it without a log; log
+		without the amount; log on save as well as submit (twice per sale); log on every
+		recalculation of one submit."""
 		_exempt.add(self.deposit)
 		cheap = self._item(f"_Test 394 Cheap {self.tag}", 10)
 		lines = [(cheap, 1), (self.deposit, 2)]
@@ -473,13 +499,24 @@ class TestNotMovable(ExemptRowsTestCase):
 		_clear_request_cache()
 
 		doc = self._doc("Sales Invoice", lines, is_pos=1, **values)
-		doc._action = "save"
 		doc.run_method("set_missing_values")
+		doc._action = "save"
 		doc.calculate_taxes_and_totals()  # D = 12 of a 24 basket; the product is 10
+		self.assertEqual(self._logs(), [], "a save does not log")
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+		doc.calculate_taxes_and_totals()
 
 		self.assertEqual(flt(doc.grand_total), flt(upstream.grand_total))
 		self.assertEqual(flt(doc.grand_total), 12)
-		self.assertEqual(len(self._logs()), 1)
+		logs = self._logs()
+		self.assertEqual(len(logs), 1)
+		short = flt(self._row(doc, self.deposit).distributed_discount_amount)
+		self.assertTrue(short, "the deposit carries a share")
+		error = frappe.get_doc("Error Log", logs[0]).error
+		self.assertIn(f"under-credited by {fmt_money(short, currency=doc.currency)}", error)
+		self.assertIn(self.company, error)
+		self.assertIn("What to do", error)
 
 
 class TestReturns(ExemptRowsTestCase):

@@ -968,6 +968,7 @@ class calculate_taxes_and_totals:
 			total_for_discount_amount = self.get_total_for_discount_amount()
 			# PR-Foundry fork patch (framework#394): per-row weights that keep the
 			# discount off exempt rows (deposits). None: no exempt row, upstream as is.
+			self._unmovable_on_pos = None
 			weights = self.discount_row_weights(total_for_discount_amount)
 			net_total = 0
 			expected_net_total = 0
@@ -1014,6 +1015,11 @@ class calculate_taxes_and_totals:
 
 				self.discount_amount_applied = True
 				self._calculate()
+				# PR-Foundry fork patch (framework#394): a paid till sale whose deposit
+				# share could not move; now that the spread is booked, report what the
+				# deposits account is short.
+				if self._unmovable_on_pos:
+					self._log_deposit_under_credit(*self._unmovable_on_pos)
 		else:
 			self.doc.base_discount_amount = 0
 
@@ -1057,45 +1063,75 @@ class calculate_taxes_and_totals:
 					)
 				else:
 					message = _("This discount is larger than the products it applies to.")
-				return self._discount_not_movable(message)
+				return self._discount_not_movable(message, exempt)
 			weights.update((id(item), 0) for item in rows if id(item) in exempt)
 			weights.update((id(item), group_net / carried_net) for item in carriers)
 		return weights
 
 	def _tax_treatment(self, item) -> tuple:
-		"""The rate each non-Actual tax row applies to ``item`` (framework#394)."""
+		"""The rate each net-based tax row applies to ``item`` (framework#394)."""
 		item_tax_map = self._load_item_tax_rate(item.item_tax_rate)
 		return tuple(
 			(tax.idx, self._get_tax_rate(tax, item_tax_map))
 			for tax in self.doc.get("taxes") or []
-			if tax.charge_type != "Actual"
+			# Neither depends on a row's net, so neither is changed by moving the
+			# discount (as get_total_for_discount_amount treats them).
+			if tax.charge_type not in ("Actual", "On Item Quantity")
 		)
 
-	def _discount_not_movable(self, message):
+	def _discount_not_movable(self, message, exempt):
 		"""Refuse the discount, or, where a refusal is impossible, spread it as upstream.
 
 		PR-Foundry fork patch (framework#394). A refusal is impossible for a point-of-sale
 		invoice (``is_pos``): the till has already taken the money, and refusing the
 		booking strands a paid sale. There the discount is spread as upstream (exempt
-		rows included, every total exact) and an Error Log names the document. Only a
-		save or submit refuses (``_action``, as upstream's own discount check); a
-		mapping or preview spreads as upstream and the save then refuses.
+		rows included, every total exact) and, at submit, an Error Log titled
+		``DEPOSIT_UNDER_CREDIT_LOG`` states the amount the deposits account is short
+		(framework#395 moves this refusal to the till, before payment). Only a save or
+		submit refuses (``_action``, as upstream's own discount check); a mapping or
+		preview spreads as upstream and the save then refuses.
 		"""
+		from erpnext.accounts.discount_exempt_rows import DiscountNotMovableError
+
 		if self.doc.get("is_pos"):
-			if self.doc.get("_action") and not self.doc.flags.get("discount_not_movable_logged"):
-				self.doc.flags.discount_not_movable_logged = True
-				frappe.log_error(
-					title="Order discount spread onto deposit lines",
-					message=f"{self.doc.doctype} {self.doc.name}: {message} The discount of "
-					f"{self.doc.discount_amount} was spread as upstream ERPNext does, so the "
-					"deposit lines carry part of it. (PR-Foundry/framework#394)",
-					reference_doctype=self.doc.doctype,
-					reference_name=self.doc.name,
-				)
+			self._unmovable_on_pos = (message, exempt)
 			return None
 		if self.doc.get("_action"):
-			frappe.throw(message, title=_("Discount not applied"))
+			frappe.throw(message, exc=DiscountNotMovableError, title=_("Discount not applied"))
 		return None
+
+	def _log_deposit_under_credit(self, reason, exempt):
+		"""One Error Log per submitted till sale: the document, the company, the amount.
+
+		Written at submit only, so a save and a submit in different requests log once.
+		"""
+		from frappe.utils import fmt_money
+
+		from erpnext.accounts.discount_exempt_rows import DEPOSIT_UNDER_CREDIT_LOG
+
+		# Submit only, and once: a save and a submit in different requests, and a submit
+		# that recalculates more than once, each log a single row.
+		if self.doc.get("_action") != "submit" or self.doc.flags.get("deposit_under_credit_logged"):
+			return
+		short = sum(flt(item.distributed_discount_amount) for item in self._items if id(item) in exempt)
+		if not short:
+			return
+		self.doc.flags.deposit_under_credit_logged = True
+		amount = fmt_money(short, currency=self.doc.currency)
+		frappe.log_error(
+			title=DEPOSIT_UNDER_CREDIT_LOG,
+			message=(
+				f"{self.doc.doctype} {self.doc.name} (company {self.doc.company}): the deposits "
+				f"account is under-credited by {amount}. {reason} The order discount of "
+				f"{fmt_money(self.doc.discount_amount, currency=self.doc.currency)} was booked as "
+				"upstream ERPNext does, so the deposit lines carry part of it.\n\n"
+				f"What to do: post a Journal Entry crediting the deposits account {amount} and "
+				"debiting the account that carries order discounts, or give the deposit item the "
+				"same tax as the products so the discount can move. PR-Foundry/framework#394, #395."
+			),
+			reference_doctype=self.doc.doctype,
+			reference_name=self.doc.name,
+		)
 
 	def get_total_for_discount_amount(self):
 		doc = self.doc
