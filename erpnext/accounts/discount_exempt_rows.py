@@ -23,11 +23,15 @@ exempt (any iterable). A row whose item is exempt:
   which can move a tax total by 0.01 at a half-cent boundary; the grand total stays
   upstream's and the cent goes to Round Off.) Where the move is impossible (no other
   row with that tax, or a discount larger than those rows), the save is refused with
-  ``DiscountNotMovableError``. A point-of-sale invoice, already paid at the till, is
-  spread as upstream and, once its submit has committed, logged once under
-  ``DEPOSIT_UNDER_CREDIT_LOG`` with the amount the deposits account is short and the
-  Journal Entry that corrects it (a till that knows the company's mode refuses such a
-  discount before payment, so this is the residual);
+  ``DiscountNotMovableError`` (a subclass per ``reason``). A point-of-sale invoice,
+  already paid at the till, is spread as upstream and, once its submit has committed,
+  logged once under ``DEPOSIT_UNDER_CREDIT_LOG`` with the amount the deposits account
+  is short and the Journal Entry that corrects it (a till that knows the company's mode
+  refuses such a discount before payment, so this is the residual). With discount
+  accounting on, the GL credits the deposit row in full and nothing is logged;
+- takes no line discount of its own, in every mode except ``SHARE``: a Desk or Shop save
+  is refused (``DepositLineDiscountError``); a paid till sale is booked and logged
+  (``DEPOSIT_LINE_DISCOUNT_LOG``);
 - does not count towards a Transaction Pricing Rule's minimum quantity or amount.
 
 How an order discount treats exempt rows is a per-company choice (PR-Foundry/framework#395),
@@ -42,16 +46,22 @@ mode is ``SAME_TAX`` (the framework#394 behaviour):
   where it cannot, a save is refused and a paid till sale is spread as upstream and logged.
 - ``MOVE_VAT``: as ``SAME_TAX``, and a share that has no same-tax row to go to moves onto
   the other rows of any tax rate, weighted so the grand total stays upstream's. Net total
-  and VAT move between rates; only for a client whose accountant agrees.
+  and VAT move between rates; only for a client whose accountant agrees. Only for a
+  Grand Total discount on a selling document (``cross_rate_allowed``); otherwise as
+  ``SAME_TAX``. With only rows of one rate left to carry the share, the taxes' total can
+  miss the grand total by one smallest unit (a cent of net moves gross by 0.01 or 0.02),
+  which goes to Round Off as any rounding difference does.
 - ``SHARE``: exempt rows take their upstream share of an order discount (they still get no
   Pricing Rule). Nothing is refused or logged.
 - ``REFUSE``: a save carrying an order discount and an exempt row is refused. A paid till
-  sale cannot be refused, so it is booked as ``SAME_TAX``.
+  sale cannot be refused, so it is booked as ``SAME_TAX`` and logged once
+  (``REFUSED_DISCOUNT_TAKEN_LOG`` when nothing is short).
 
-A return (``is_return`` with ``return_against``) mirrors its original: a row is exempt
-exactly when the original row it returns took no share of the original's discount, so
-a credit note for an invoice booked before this patch reverses that invoice's own
-allocation.
+A return (``is_return`` with ``return_against``) reverses its original as booked, whatever
+the mode is now, and is never refused: a return traced row by row takes each original
+row's share pro rata to the quantity returned, and its discount is their sum
+(``mirrored_return_shares``); one with an untraced row exempts the rows whose original
+took no share and moves as ``MOVE_VAT``.
 
 With no hook registered, or no exempt row on the document, nothing changes.
 """
@@ -81,10 +91,47 @@ BY_SETTING = "setting"
 # The Error Log a paid till sale writes when its deposit share could not move: the
 # morning check and an accountant search for this title.
 DEPOSIT_UNDER_CREDIT_LOG = "Deposit under-credited by an order discount"
+# framework#395: a paid till sale whose deposit line itself was discounted, and one that
+# carried an order discount the company refuses (a stale till), each logged once.
+DEPOSIT_LINE_DISCOUNT_LOG = "Deposit line discounted on a till sale"
+REFUSED_DISCOUNT_TAKEN_LOG = "Order discount taken although the company refuses them"
+
+SELLING_DOCTYPES = ("Quotation", "Sales Order", "Delivery Note", "Sales Invoice", "POS Invoice")
+# Where ERPNext applies a tax row's Deduct sign (get_tax_amount_if_for_valuation_or_deduction).
+BUYING_DOCTYPES = ("Purchase Order", "Purchase Invoice", "Purchase Receipt", "Supplier Quotation")
 
 
 class DiscountNotMovableError(frappe.ValidationError):
-	"""An order discount that cannot be kept off the exempt rows without changing a total."""
+	"""An order discount that cannot be kept off the exempt rows without changing a total.
+
+	``reason`` names why (``NO_SAME_TAX``, ``LARGER``, ``BY_SETTING``), so callers decide on
+	the code rather than on the (translatable) message.
+	"""
+
+	reason: str | None = None
+
+
+class NoSameTaxError(DiscountNotMovableError):
+	reason = NO_SAME_TAX
+
+
+class DiscountTooLargeError(DiscountNotMovableError):
+	reason = LARGER
+
+
+class DiscountRefusedBySettingError(DiscountNotMovableError):
+	reason = BY_SETTING
+
+
+REFUSAL_ERRORS = {
+	NO_SAME_TAX: NoSameTaxError,
+	LARGER: DiscountTooLargeError,
+	BY_SETTING: DiscountRefusedBySettingError,
+}
+
+
+class DepositLineDiscountError(frappe.ValidationError):
+	"""A discount on an exempt (deposit) row itself, which the company's mode does not allow."""
 
 
 # The return row's link to the row it returns, per returnable doctype.
@@ -116,23 +163,88 @@ def is_exempt_item(item_code) -> bool:
 	return bool(item_code) and item_code in exempt_item_codes([item_code])
 
 
+def is_traced_return(doc) -> bool:
+	return bool(doc.get("is_return") and doc.get("return_against") and RETURN_SOURCE.get(doc.doctype))
+
+
 def order_discount_exemptions(doc, items) -> tuple[set[int], str]:
 	"""``(id() of the exempt rows, mode)`` for spreading ``doc``'s order discount (framework#395).
 
-	A return that can be traced to its original mirrors it whatever the mode now says,
-	so a credit note reverses the allocation its invoice was actually booked with; it is
-	moved as ``MOVE_VAT`` when the company is in that mode, else as ``SAME_TAX`` (a return
-	is never refused by ``REFUSE``: the discount was the original's). Otherwise, under
-	``SHARE`` nothing is exempt from the order discount.
+	A return whose rows cannot all be traced (see ``mirrored_return_shares``) exempts the
+	rows whose original took no share and is planned as ``MOVE_VAT`` whatever the mode now
+	says (a return copies its original's composition, so the move reproduces the original
+	allocation); the caller never refuses a return. Otherwise, under ``SHARE`` nothing is
+	exempt from the order discount.
 	"""
 	mode = discount_mode(doc.get("company"))
 	mirrored = _mirrored_return_rows(doc, items)
 	if mirrored is not None:
-		return mirrored, (MOVE_VAT if mode == MOVE_VAT else SAME_TAX)
+		return mirrored, MOVE_VAT
 	if mode == SHARE:
 		return set(), mode
 	codes = exempt_item_codes(item.item_code for item in items)
 	return {id(item) for item in items if item.item_code in codes}, mode
+
+
+def mirrored_return_shares(doc, items) -> dict[int, float] | None:
+	"""For a return whose every row is traced: each row's share of the discount, as booked.
+
+	framework#395 I1. A credit note reverses what its original booked per row, whatever the
+	Company's mode is now: row i takes ``original share x returned qty / original qty``
+	(negative, as the qty is). The return's discount is then the sum of those shares, so a
+	credit note for deposits only, whose original rows took no share, carries no discount.
+	None when ``doc`` is not a return, or a row is not linked to an original row.
+	"""
+	if not is_traced_return(doc) or not items:
+		return None
+	field, child_doctype = RETURN_SOURCE[doc.doctype]
+	names = [item.get(field) for item in items]
+	if not all(names):
+		return None
+	source = {
+		row.name: row
+		for row in frappe.get_all(
+			child_doctype,
+			filters={"name": ["in", list(set(names))]},
+			fields=["name", "qty", "distributed_discount_amount"],
+		)
+	}
+	if len(source) != len(set(names)):
+		return None
+	shares = {}
+	for item, name in zip(items, names, strict=True):
+		row = source[name]
+		shares[id(item)] = (
+			flt(row.distributed_discount_amount) * flt(item.qty) / flt(row.qty) if flt(row.qty) else 0.0
+		)
+	return shares
+
+
+def cross_rate_allowed(doc) -> bool:
+	"""Whether ``MOVE_VAT`` may move a share across tax rates on ``doc`` (framework#395 C2, C3).
+
+	The move keeps the gross reduction equal to upstream's. That is the discount itself
+	only when the discount is taken off the Grand Total; on a Net Total discount the rows'
+	discount would no longer add up to it, and the GL would not balance. And mode 2 is a
+	choice about VAT on sales: a buying document always moves within one tax treatment.
+	"""
+	return (
+		doc.doctype in SELLING_DOCTYPES and (doc.get("apply_discount_on") or "Grand Total") == "Grand Total"
+	)
+
+
+def deposits_credited_in_full(doc) -> bool:
+	"""Whether the GL credits each row its undiscounted amount (discount accounting).
+
+	The same condition ``TaxService.get_amount_and_base_amount`` books on: with discount
+	accounting on, an order discount and an additional discount account, each income row
+	is credited ``net + distributed`` and the whole discount is debited to the discount
+	account, so a deposit row that carried a share is not short (framework#395 C1).
+	"""
+	enabled = getattr(doc, "enable_discount_accounting", None)
+	if enabled is None:
+		enabled = frappe.get_single_value("Selling Settings", "enable_discount_accounting")
+	return bool(enabled and doc.get("discount_amount") and doc.get("additional_discount_account"))
 
 
 def deposit_under_credit_message(doc, exempt_rows, items, reason: str) -> str:
@@ -160,18 +272,16 @@ def deposit_under_credit_message(doc, exempt_rows, items, reason: str) -> str:
 	exempt_ids = {id(row) for row in exempt_rows}
 	deposit_accounts = ", ".join(sorted({row.income_account for row in exempt_rows if row.income_account}))
 	deposit_accounts = deposit_accounts or _("the deposits account")
-	discount_account = doc.get("additional_discount_account") if _discount_accounting() else None
-	if discount_account:
-		other = _("the discount account {0}").format(discount_account)
-	else:
-		product_accounts = ", ".join(
-			sorted({row.income_account for row in items if id(row) not in exempt_ids and row.income_account})
-		)
-		other = (
-			_("the products' income account {0}").format(product_accounts)
-			if product_accounts
-			else _("the account the products' income was booked to")
-		)
+	# Without discount accounting ERPNext books a spread order discount inside each row's
+	# income line; with it, nothing is short and no log is written (deposits_credited_in_full).
+	product_accounts = ", ".join(
+		sorted({row.income_account for row in items if id(row) not in exempt_ids and row.income_account})
+	)
+	other = (
+		_("the products' income account {0}").format(product_accounts)
+		if product_accounts
+		else _("the account the products' income was booked to")
+	)
 
 	head = f"{doc.doctype} {doc.name} (company {doc.company}, {doc.get('posting_date')}): "
 	booked = _(
@@ -200,24 +310,23 @@ def deposit_under_credit_message(doc, exempt_rows, items, reason: str) -> str:
 	)
 
 
-def _discount_accounting() -> bool:
-	from frappe.utils import cint
-
-	return bool(cint(frappe.get_single_value("Selling Settings", "enable_discount_accounting")))
-
-
-def log_deposit_under_credit(doctype: str, name: str, message: str) -> None:
-	"""Write the under-credit log for a booked till sale, once (framework#395 L2).
+def log_deposit_under_credit(
+	doctype: str, name: str, message: str, title: str = DEPOSIT_UNDER_CREDIT_LOG
+) -> None:
+	"""Write a till sale's deposit log, once per document and title (framework#395 L2).
 
 	Runs after the submit commits. A submit undone later by a savepoint rollback leaves
 	nothing booked, and a pos retry of a sale already logged finds the log: neither writes.
+	The existing-log check is check-then-insert: two workers committing the same document
+	at once could both write. pos books a sale once (its idempotent ledger), so the worst
+	case is a duplicate log, never a wrong figure.
 	"""
 	if frappe.db.get_value(doctype, name, "docstatus") != 1:
 		return
 	if frappe.get_all(
 		"Error Log",
 		filters={
-			"method": DEPOSIT_UNDER_CREDIT_LOG,
+			"method": title,
 			"reference_doctype": doctype,
 			"reference_name": name,
 		},
@@ -226,7 +335,7 @@ def log_deposit_under_credit(doctype: str, name: str, message: str) -> None:
 	):
 		return
 	frappe.log_error(
-		title=DEPOSIT_UNDER_CREDIT_LOG,
+		title=title,
 		message=message,
 		reference_doctype=doctype,
 		reference_name=name,
@@ -298,7 +407,7 @@ def _discount_mode(company: str) -> str:
 	return SAME_TAX
 
 
-def tax_treatment(taxes, rate_for) -> tuple[tuple, float | None]:
+def tax_treatment(taxes, rate_for, doctype: str | None = None) -> tuple[tuple, float | None]:
 	"""A row's tax treatment: ``(key, gross factor)`` (framework#394, #395).
 
 	``key`` is the rate each net-based tax row applies to the row; rows with equal keys are
@@ -310,7 +419,9 @@ def tax_treatment(taxes, rate_for) -> tuple[tuple, float | None]:
 	net-based tax row is not ``On Net Total`` (a compounding row makes the factor depend
 	on other rows), so no move across rates is attempted.
 
-	``rate_for(tax)`` returns the rate the tax row applies to this row.
+	``rate_for(tax)`` returns the rate the tax row applies to this row. As ERPNext's
+	``get_tax_amount_if_for_valuation_or_deduction``: a ``Valuation`` row adds nothing to
+	the total, so it is left out; ``Deduct`` subtracts only on a buying ``doctype``.
 	"""
 	from erpnext.stock.get_item_details import NOT_APPLICABLE_TAX
 
@@ -318,7 +429,7 @@ def tax_treatment(taxes, rate_for) -> tuple[tuple, float | None]:
 	factor = 1.0
 	linear = True
 	for tax in taxes or []:
-		if tax.get("charge_type") in ("Actual", "On Item Quantity"):
+		if tax.get("charge_type") in ("Actual", "On Item Quantity") or tax.get("category") == "Valuation":
 			continue
 		rate = rate_for(tax)
 		key.append((tax.get("idx"), rate))
@@ -326,7 +437,7 @@ def tax_treatment(taxes, rate_for) -> tuple[tuple, float | None]:
 			linear = False
 			continue
 		if rate != NOT_APPLICABLE_TAX:
-			sign = -1 if tax.get("add_deduct_tax") == "Deduct" else 1
+			sign = -1 if doctype in BUYING_DOCTYPES and tax.get("add_deduct_tax") == "Deduct" else 1
 			factor += sign * flt(rate) / 100
 	return tuple(key), (factor if linear else None)
 
@@ -350,7 +461,9 @@ class DiscountPlan(NamedTuple):
 	refusal: str | None
 
 
-def plan_discount(rows: list[DiscountRow], discount: float, total: float, mode: str) -> DiscountPlan:
+def plan_discount(
+	rows: list[DiscountRow], discount: float, total: float, mode: str, *, cross_rate: bool = True
+) -> DiscountPlan:
 	"""Spread an order discount ``discount`` over ``rows`` without the exempt ones (pure).
 
 	PR-Foundry fork patch (framework#394, #395). Upstream gives row i the share
@@ -360,10 +473,14 @@ def plan_discount(rows: list[DiscountRow], discount: float, total: float, mode: 
 	Under ``MOVE_VAT`` a share with nowhere to go in its own treatment moves onto every
 	other row, weighted by gross so the grand total stays upstream's. Used by
 	``calculate_taxes_and_totals`` and by a till's pre-check, so both decide alike.
+
+	``cross_rate`` False keeps ``MOVE_VAT`` to the same-tax move (framework#395 C2/C3): the
+	cross-rate move keeps the gross reduction, which is the discount only for a Grand Total
+	discount on a selling document.
 	"""
 	if not discount or not total or not any(row.exempt for row in rows) or mode == SHARE:
 		return DiscountPlan(None, None)
-	same_tax = _plan(rows, discount, total, allow_cross_rate=mode == MOVE_VAT)
+	same_tax = _plan(rows, discount, total, allow_cross_rate=mode == MOVE_VAT and cross_rate)
 	if mode == REFUSE:
 		return DiscountPlan(same_tax.weights, BY_SETTING)
 	return same_tax

@@ -18,20 +18,26 @@ from frappe.tests import IntegrationTestCase
 from frappe.utils import add_days, flt, fmt_money, now, nowdate
 
 from erpnext.accounts.discount_exempt_rows import (
+	DEPOSIT_LINE_DISCOUNT_LOG,
 	DEPOSIT_UNDER_CREDIT_LOG,
 	HOOK,
 	MODE_HOOK,
 	MODES,
 	MOVE_VAT,
+	NO_SAME_TAX,
 	REFUSE,
+	REFUSED_DISCOUNT_TAKEN_LOG,
 	SAME_TAX,
 	SHARE,
+	DepositLineDiscountError,
 	DiscountNotMovableError,
 	DiscountRow,
+	cross_rate_allowed,
 	deposit_under_credit_message,
 	discount_mode,
 	log_deposit_under_credit,
 	plan_discount,
+	tax_treatment,
 )
 
 SAVEPOINT = "erpnext_394_exempt_rows"
@@ -136,6 +142,32 @@ class ExemptRowsTestCase(IntegrationTestCase):
 			for f in frappe.db.after_commit._functions
 			if getattr(f, "func", None) is log_deposit_under_credit
 		]
+
+	@classmethod
+	def _pending_titles(cls) -> list:
+		return [f.args[3] if len(f.args) > 3 else DEPOSIT_UNDER_CREDIT_LOG for f in cls._pending_logs()]
+
+	@staticmethod
+	def _absorbed(doc) -> float:
+		"""What ERPNext pinned onto the grand total beyond the taxes' own total
+		(``grand_total_diff``): the amount that reaches Round Off."""
+		return flt(flt(doc.grand_total) - flt(doc.taxes[-1].total), 2) if doc.get("taxes") else 0.0
+
+	def _assert_nothing_absorbed(self, doc, upstream=None, allow_unit=False):
+		"""framework#395 I2. With a Grand Total discount and exclusive tax, ERPNext pins the
+		grand total to upstream's whatever the rows say, so "the grand total is upstream's"
+		cannot fail; this can. Nothing beyond upstream's own rounding difference may be
+		absorbed: 0 with no upstream to compare, else upstream's own (inclusive tax's
+		back-out can leave a cent upstream as well)."""
+		expected = self._absorbed(upstream) if upstream is not None else 0.0
+		message = f"absorbed {self._absorbed(doc)}, upstream {expected}"
+		if allow_unit:
+			# The cross-rate move leaves only 15% rows to carry the share: their gross moves
+			# by 0.01 or 0.02 per cent of net, so about one grand total in seven cannot be
+			# met exactly and a cent is absorbed. A wrong weighting moves tenths.
+			self.assertLessEqual(abs(flt(self._absorbed(doc) - expected, 2)), 0.01, message)
+		else:
+			self.assertEqual(self._absorbed(doc), expected, message)
 
 	def _drop_pending_logs(self):
 		for f in self._pending_logs():
@@ -617,7 +649,7 @@ class TestUnderCreditLog(ExemptRowsTestCase):
 
 	def test_the_message_names_the_accounts_and_the_company_currency(self):
 		"""Mutations: name no account; give only the document-currency amount on a
-		foreign-currency sale; debit the products when discount accounting is on."""
+		foreign-currency sale."""
 		doc = self._pos_doc(self._vat_free_basket(), discount_amount=9, taxes=self._tax_rows())
 		deposit = self._row(doc, self.deposit)
 		product = self._row(doc, self.product)
@@ -631,17 +663,41 @@ class TestUnderCreditLog(ExemptRowsTestCase):
 		)
 		self.assertIn(f"debiting the products' income account {product.income_account}", message)
 
-		with patch("erpnext.accounts.discount_exempt_rows._discount_accounting", return_value=True):
-			doc.additional_discount_account = "_Test 394 Discount Account"
-			message = deposit_under_credit_message(doc, exempt, doc.items, "Reason.")
-		self.assertIn("debiting the discount account _Test 394 Discount Account", message)
-
 		foreign = next(c for c in ("USD", "EUR", "GBP", "ZAR", "NZD") if c != self.currency)
 		doc.currency, doc.conversion_rate = foreign, 2
 		message = deposit_under_credit_message(doc, exempt, doc.items, "Reason.")
 		base = fmt_money(flt(short * 2, 2), currency=self.currency)
 		self.assertIn(f"({base} in {self.currency})", message)
 		self.assertIn(f"crediting {deposit.income_account} {base}", message)
+
+	def test_with_discount_accounting_the_deposits_are_not_short_and_nothing_is_logged(self):
+		"""framework#395 C1. With discount accounting on and an additional discount account,
+		the GL credits each row net + its share and debits the whole discount to that
+		account, so the deposit row is credited in full: no under-credit log, no Journal
+		Entry advice. Mutation: drop the deposits_credited_in_full check (the log tells the
+		accountant to over-credit the deposits account)."""
+		from erpnext.accounts.services.taxes import TaxService
+
+		lines = self._vat_free_basket()
+		doc = self._doc(
+			"Sales Invoice",
+			lines,
+			is_pos=1,
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+			taxes=self._tax_rows(),
+			additional_discount_account=self.tax_account,
+		)
+		doc._enable_discount_accounting = 1  # Selling Settings' flag, as the invoice caches it
+		doc.run_method("set_missing_values")
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+
+		deposit = self._row(doc, self.deposit)
+		self.assertTrue(flt(deposit.distributed_discount_amount), "the deposit carries a share")
+		credited, _base = TaxService(doc).get_amount_and_base_amount(deposit, 1)
+		self.assertEqual(flt(credited, 2), flt(deposit.net_amount + deposit.distributed_discount_amount, 2))
+		self.assertEqual(self._pending_logs(), [])
 
 	def test_a_credit_note_reads_the_other_way_round(self):
 		"""Mutation: word a return like a sale ("under-credited by -R 1.40 ... crediting")."""
@@ -702,16 +758,37 @@ class TestReturns(ExemptRowsTestCase):
 		self.assertEqual(flt(self._row(credit, self.deposit).net_amount), -2 * DEPOSIT_RATE)
 		self.assertEqual(flt(credit.grand_total), -flt(si.grand_total))
 
-	def test_a_credit_note_for_deposits_only_is_refused(self):
-		"""Mutation: spread the copied discount onto the deposit rows (upstream: the whole
-		order's discount lands on the returned jars)."""
+	def test_a_credit_note_for_deposits_only_gives_the_deposits_back_in_full(self):
+		"""framework#395 I1 (it was refused under #394): a traced return reverses its
+		original's booked per-row discount and is never refused. The returned jars took no
+		share of the sale's discount, so the credit note carries none. Mutation: keep the
+		copied discount (upstream: the whole order's discount lands on the returned jars)."""
 		_exempt.add(self.deposit)
 		si = self._invoice([(self.product, 2), (self.deposit, 2)], discount_amount=9)
 
 		credit = self._return_of(si, keep={self.deposit})
-		with self.assertRaises(frappe.ValidationError) as refused:
-			credit.insert(ignore_permissions=True)
-		self.assertIn("larger than the products", str(refused.exception))
+		credit.insert(ignore_permissions=True)
+
+		self.assertEqual(flt(credit.discount_amount), 0)
+		self.assertEqual(flt(self._row(credit, self.deposit).net_amount), -2 * DEPOSIT_RATE)
+		self.assertEqual(flt(credit.grand_total), -2 * DEPOSIT_RATE)
+
+	def test_a_partial_credit_note_reverses_its_rows_share_pro_rata(self):
+		"""framework#395 I1. Half the products back: they reverse half their booked share,
+		the deposits none. Mutation: plan the return afresh (the copied whole discount lands
+		on the returned half)."""
+		_exempt.add(self.deposit)
+		si = self._invoice([(self.product, 2), (self.deposit, 2)], discount_amount=9)
+		original = flt(self._row(si, self.product).distributed_discount_amount)
+
+		credit = self._return_of(si)
+		for row in credit.items:
+			row.qty = -1
+		credit.insert(ignore_permissions=True)
+
+		self.assertEqual(flt(self._row(credit, self.product).distributed_discount_amount), -original / 2)
+		self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(flt(credit.discount_amount), -original / 2)
 
 
 class TestModes(ExemptRowsTestCase):
@@ -775,7 +852,7 @@ class TestModes(ExemptRowsTestCase):
 				if vat_free:
 					with self.assertRaises(DiscountNotMovableError) as refused:
 						self._order(lines, **values)
-					self.assertIn("same tax", str(refused.exception))
+					self.assertEqual(refused.exception.reason, NO_SAME_TAX)
 					till = self._till(lines, exempt=True, **values)
 					self.assertEqual(self._figures(till), self._figures(upstream_till))
 					self.assertTrue(self._share(till), "booked as upstream, the deposit carries a share")
@@ -805,6 +882,7 @@ class TestModes(ExemptRowsTestCase):
 					self.assertEqual(flt(deposit.net_amount), self._undiscounted_net(doc, deposit))
 					self.assertEqual(flt(doc.grand_total), flt(before.grand_total))
 					self.assertEqual(flt(doc.rounded_total), flt(before.rounded_total))
+					self._assert_nothing_absorbed(doc, before)
 				if vat_free:
 					# The 0% deposit's share went onto 15% products: VAT moved between rates.
 					self.assertNotEqual(
@@ -860,15 +938,16 @@ class TestModes(ExemptRowsTestCase):
 				_upstream, upstream_till, lines, values = self._case(REFUSE, inclusive, vat_free)
 				with self.assertRaises(DiscountNotMovableError) as refused:
 					self._order(lines, **values)
+				self.assertEqual(refused.exception.reason, "setting")
 				self.assertIn("does not allow an order discount", str(refused.exception))
 				till = self._till(lines, exempt=True, **values)
 				self.assertEqual(flt(till.grand_total), flt(upstream_till.grand_total))
 				if vat_free:  # booked as mode 1 would: upstream, logged
 					self.assertTrue(self._share(till))
 					self.assertEqual(len(self._pending_logs()), 1)
-				else:
+				else:  # booked as the same-tax move: nothing short, the refusal is logged (M1)
 					self.assertEqual(self._share(till), 0)
-					self.assertEqual(self._pending_logs(), [])
+					self.assertEqual(self._pending_titles(), [REFUSED_DISCOUNT_TAKEN_LOG])
 				self._drop_pending_logs()
 
 	def test_a_document_without_a_discount_or_a_deposit_is_untouched_in_every_mode(self):
@@ -914,6 +993,7 @@ class TestMoveVatPlan(ExemptRowsTestCase):
 					self.assertEqual(flt(self._row(doc, self.deposit).distributed_discount_amount), 0)
 					self.assertEqual(flt(doc.grand_total), flt(upstream.grand_total))
 					self.assertEqual(flt(doc.rounded_total), flt(upstream.rounded_total))
+					self._assert_nothing_absorbed(doc, upstream, allow_unit=True)
 
 	def test_a_discount_larger_than_the_products_is_refused(self):
 		"""Mutation: skip the per-carrier check (a product row goes below zero)."""
@@ -1029,3 +1109,229 @@ class TestReturnsUnderModes(ExemptRowsTestCase):
 
 		self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
 		self.assertEqual(flt(credit.grand_total), -flt(si.grand_total))
+
+
+class TestRoundOne(ExemptRowsTestCase):
+	"""framework#395 fix round 1: C2, C3, I1, I2, M1 (refuse mode), M6 (deposit line discounts)."""
+
+	def _vat_free_deposit(self):
+		self.deposit = self._taxed_item("Jar Deposit 0", DEPOSIT_RATE, self.zero_template)
+		_exempt.add(self.deposit)
+		_clear_request_cache()
+
+	def test_mode_2_on_a_net_total_discount_moves_within_one_rate_only(self):
+		"""C2. The cross-rate move keeps the gross reduction, which is the discount only
+		on a Grand Total discount. Mutation: let Net Total move across rates (the rows'
+		discount no longer adds up to it: Round Off, or Debit and Credit not equal)."""
+		self._set_mode(MOVE_VAT)
+		self._vat_free_deposit()
+		with self.assertRaises(DiscountNotMovableError) as refused:
+			self._order(
+				[(self.product, 2), (self.deposit, 2)],
+				taxes=self._tax_rows(),
+				apply_discount_on="Net Total",
+				discount_amount=9,
+			)
+		self.assertEqual(refused.exception.reason, NO_SAME_TAX)
+		moved = self._order(
+			[(self.product, 2), (self.deposit, 2)],
+			taxes=self._tax_rows(),
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+		)
+		self.assertEqual(flt(self._row(moved, self.deposit).distributed_discount_amount), 0)
+
+	def test_the_cross_rate_move_is_for_grand_total_discounts_on_selling_documents(self):
+		"""C2, C3. Mutation: allow it on a buying document or a Net Total discount."""
+		for doctype, on, allowed in (
+			("Sales Invoice", "Grand Total", True),
+			("Sales Order", None, True),
+			("Sales Invoice", "Net Total", False),
+			("Purchase Invoice", "Grand Total", False),
+			("Purchase Order", "Grand Total", False),
+		):
+			with self.subTest(doctype=doctype, on=on):
+				doc = frappe.new_doc(doctype)
+				doc.apply_discount_on = on
+				self.assertEqual(cross_rate_allowed(doc), allowed)
+
+	def test_tax_treatment_leaves_valuation_out_and_deducts_only_on_buying(self):
+		"""C3, as get_tax_amount_if_for_valuation_or_deduction. Mutations: count a Valuation
+		row in the gross factor; apply Deduct on a selling document."""
+		taxes = [
+			frappe._dict(idx=1, charge_type="On Net Total", rate=15, category="Total", add_deduct_tax="Add"),
+			frappe._dict(
+				idx=2, charge_type="On Net Total", rate=5, category="Valuation", add_deduct_tax="Add"
+			),
+			frappe._dict(
+				idx=3, charge_type="On Net Total", rate=2, category="Total", add_deduct_tax="Deduct"
+			),
+		]
+		key, selling = tax_treatment(taxes, lambda tax: tax.rate, "Sales Invoice")
+		self.assertEqual(key, ((1, 15), (3, 2)))
+		self.assertAlmostEqual(selling, 1.17, places=9)
+		_key, buying = tax_treatment(taxes, lambda tax: tax.rate, "Purchase Invoice")
+		self.assertAlmostEqual(buying, 1.13, places=9)
+
+	def test_a_mode_2_invoice_returned_after_the_company_switches_mode_mirrors_it(self):
+		"""I1. Booked in mode 2 (the 0% deposit's share moved onto 15% products); the
+		Company then switches mode; the credit note reverses the booked per-row shares and
+		is never refused. Mutation: plan the return in the current mode (same tax only finds
+		no carrier for the deposit and refuses the credit note)."""
+		self._set_mode(MOVE_VAT)
+		self._vat_free_deposit()
+		si = self._doc(
+			"Sales Invoice",
+			[(self.product, 2), (self.deposit, 2)],
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+			taxes=self._tax_rows(),
+		)
+		si.insert(ignore_permissions=True)
+		si.submit()
+		self.assertEqual(flt(self._row(si, self.deposit).distributed_discount_amount), 0)
+		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
+
+		for mode in (SAME_TAX, REFUSE, SHARE):
+			with self.subTest(mode=mode):
+				self._set_mode(mode)
+				credit = make_sales_return(si.name)
+				credit.insert(ignore_permissions=True)
+				self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
+				self.assertEqual(
+					flt(self._row(credit, self.product).distributed_discount_amount),
+					-flt(self._row(si, self.product).distributed_discount_amount),
+				)
+				self.assertEqual(flt(credit.grand_total), -flt(si.grand_total))
+				frappe.delete_doc("Sales Invoice", credit.name, force=True, ignore_permissions=True)
+
+	def _submitted(self, lines, inclusive):
+		si = self._doc(
+			"Sales Invoice",
+			lines,
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+			taxes=self._tax_rows(inclusive),
+		)
+		si.insert(ignore_permissions=True)
+		si.submit()
+		return si
+
+	def _round_off(self, si) -> float:
+		account = frappe.get_cached_value("Company", self.company, "round_off_account")
+		return flt(
+			sum(
+				flt(row.debit) - flt(row.credit)
+				for row in frappe.get_all(
+					"GL Entry",
+					filters={"voucher_no": si.name, "account": account, "is_cancelled": 0},
+					fields=["debit", "credit"],
+				)
+			),
+			2,
+		)
+
+	def test_a_mode_2_invoice_posts_no_round_off_of_its_own(self):
+		"""I2. Submitted in mode 2 under exclusive and inclusive tax, against the same
+		invoice with no deposit exempt (upstream): the move absorbs nothing into the grand
+		total and posts nothing to Round Off beyond upstream's own rounding. Under
+		exclusive tax both are 0. Mutation: move by net, not gross (the grand total is
+		still pinned, so only these checks catch it)."""
+		self._set_mode(MOVE_VAT)
+		self.deposit = self._taxed_item("Jar Deposit 0", DEPOSIT_RATE, self.zero_template)
+		lines = [(self.product, 2), (self.other, 1), (self.deposit, 2)]
+		for inclusive in (False, True):
+			with self.subTest(inclusive=inclusive):
+				_exempt.clear()
+				_clear_request_cache()
+				upstream = self._submitted(lines, inclusive)
+				_exempt.add(self.deposit)
+				_clear_request_cache()
+				si = self._submitted(lines, inclusive)
+
+				self.assertEqual(flt(self._row(si, self.deposit).distributed_discount_amount), 0)
+				self.assertEqual(flt(si.grand_total), flt(upstream.grand_total))
+				self._assert_nothing_absorbed(si, upstream)
+				self.assertEqual(self._round_off(si), self._round_off(upstream))
+				if not inclusive:
+					self._assert_nothing_absorbed(si)
+					self.assertEqual(self._round_off(si), 0)
+
+	def test_refuse_mode_logs_a_discount_a_stale_till_took(self):
+		"""M1. Refuse mode, a deposit taxed like the products (movable): a paid till sale
+		books with the same-tax move, nothing is short, and one log says the refused
+		discount was taken. Mutation: log only when the deposits are short (silent)."""
+		self._set_mode(REFUSE)
+		_exempt.add(self.deposit)
+		doc = self._doc(
+			"Sales Invoice",
+			[(self.product, 2), (self.deposit, 2)],
+			is_pos=1,
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+			taxes=self._tax_rows(),
+		)
+		doc.run_method("set_missing_values")
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+
+		self.assertEqual(flt(self._row(doc, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(self._pending_titles(), [REFUSED_DISCOUNT_TAKEN_LOG])
+
+	def _discounted_deposit(self, **values):
+		doc = self._doc("Sales Order", [(self.product, 1), (self.deposit, 2)], **values)
+		self._row(doc, self.deposit).discount_percentage = 10
+		return doc
+
+	def test_a_deposit_line_takes_no_line_discount_on_desk(self):
+		"""M6. Mutations: drop the check (the deposits account is short by the discount);
+		apply it in share mode too."""
+		_exempt.add(self.deposit)
+		for mode in (SAME_TAX, MOVE_VAT, REFUSE):
+			with self.subTest(mode=mode):
+				self._set_mode(mode)
+				with self.assertRaises(DepositLineDiscountError):
+					self._discounted_deposit().insert(ignore_permissions=True)
+		self._set_mode(SHARE)
+		shared = self._discounted_deposit().insert(ignore_permissions=True)
+		self.assertEqual(flt(self._row(shared, self.deposit).rate), DEPOSIT_RATE * 0.9)
+		product = self._doc("Sales Order", [(self.product, 1), (self.deposit, 2)])
+		self._row(product, self.product).discount_percentage = 10
+		self._set_mode(SAME_TAX)
+		product.insert(ignore_permissions=True)  # a product line keeps its discount
+
+	def test_a_deposit_line_discount_on_a_paid_till_sale_is_logged(self):
+		"""M6. A paid till sale cannot be refused: booked and logged once. Mutation: refuse
+		it (a paid sale strands)."""
+		_exempt.add(self.deposit)
+		doc = self._doc("Sales Invoice", [(self.product, 1), (self.deposit, 2)], is_pos=1)
+		self._row(doc, self.deposit).discount_percentage = 10
+		doc.run_method("set_missing_values")
+		self._row(doc, self.deposit).discount_percentage = 10
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+		doc.calculate_taxes_and_totals()
+		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
+
+	def test_a_return_with_an_untraced_row_is_never_refused(self):
+		"""I1. A credit note whose deposit row is not linked to its original cannot mirror
+		shares; it still never refuses (the discount was the original's). Mutation: let a
+		return refuse like a sale (deposits only, the copied discount is larger than any
+		product on it)."""
+		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
+
+		_exempt.add(self.deposit)
+		si = self._doc(
+			"Sales Invoice",
+			[(self.product, 2), (self.deposit, 2)],
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+		)
+		si.insert(ignore_permissions=True)
+		si.submit()
+		credit = make_sales_return(si.name)
+		credit.items = [row for row in credit.items if row.item_code == self.deposit]
+		credit.items[0].sales_invoice_item = None
+		_clear_request_cache()
+		credit.insert(ignore_permissions=True)
+		self.assertEqual(credit.docstatus, 0)

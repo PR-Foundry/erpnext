@@ -57,6 +57,8 @@ class calculate_taxes_and_totals:
 		self.ignore_tax_template_validation = ignore_tax_template_validation
 
 		self._calculate()
+		# PR-Foundry fork patch (framework#395 M6): a deposit line takes no line discount.
+		self._exempt_row_line_discounts()
 
 		if self.doc.meta.get_field("discount_amount") and not self.has_mapped_discount:
 			self.set_discount_amount()
@@ -1026,21 +1028,34 @@ class calculate_taxes_and_totals:
 	def discount_row_weights(self, total_for_discount_amount):
 		"""Per-row multipliers on upstream's share of an order discount (framework#394, #395).
 
-		PR-Foundry fork patch. The company's mode (``discount_exempt_rows.discount_mode``)
-		decides what happens to the exempt rows' share; ``plan_discount`` computes it, the
-		same function a till's pre-check calls. Returns None when no row is exempt (or the
-		mode lets them share the discount): upstream as is.
+		PR-Foundry fork patch. A return traced row by row to its original reverses the
+		original's booked per-row shares (``_mirror_weights``). Otherwise the company's mode
+		(``discount_exempt_rows.discount_mode``) decides what happens to the exempt rows'
+		share; ``plan_discount`` computes it, the same function a till's pre-check calls.
+		Returns None when no row is exempt (or the mode lets them share the discount):
+		upstream as is.
+
+		The cross-rate move of ``MOVE_VAT`` keeps the gross reduction, which equals the
+		discount only for a Grand Total discount on a selling document; elsewhere the mode
+		moves within one tax treatment only (framework#395 C2, C3).
 
 		Where the mode refuses the discount, see ``_discount_not_movable``.
 		"""
 		from erpnext.accounts.discount_exempt_rows import (
 			DiscountRow,
+			cross_rate_allowed,
+			mirrored_return_shares,
 			order_discount_exemptions,
 			plan_discount,
 		)
 
 		if not total_for_discount_amount:
 			return None
+		shares = mirrored_return_shares(self.doc, self._items)
+		if shares is not None:
+			weights = self._mirror_weights(shares, total_for_discount_amount)
+			if weights is not None:
+				return weights
 		exempt, mode = order_discount_exemptions(self.doc, self._items)
 		if not exempt:
 			return None
@@ -1049,7 +1064,13 @@ class calculate_taxes_and_totals:
 		for item in self._items:
 			key, factor = self._tax_treatment(item)
 			rows.append(DiscountRow(key, flt(item.net_amount), id(item) in exempt, factor))
-		plan = plan_discount(rows, flt(self.doc.discount_amount), total_for_discount_amount, mode)
+		plan = plan_discount(
+			rows,
+			flt(self.doc.discount_amount),
+			total_for_discount_amount,
+			mode,
+			cross_rate=cross_rate_allowed(self.doc),
+		)
 		weights = (
 			None
 			if plan.weights is None
@@ -1059,12 +1080,47 @@ class calculate_taxes_and_totals:
 			return self._discount_not_movable(plan.refusal, exempt, weights)
 		return weights
 
+	def _mirror_weights(self, shares, total_for_discount_amount):
+		"""Weights that give each return row exactly its mirrored share (framework#395 I1).
+
+		The return's discount becomes the sum of those shares (their gross under a Grand
+		Total discount, as the original's discount was), replacing the copied one, so the
+		spread lands each share on its own row and the totals stay consistent. None (the
+		caller falls back to the exemption plan) when a row's gross cannot be derived (a
+		compounding tax).
+		"""
+		grand_total_basis = self.doc.apply_discount_on != "Net Total" and self.doc.get("taxes")
+		discount = 0.0
+		for item in self._items:
+			factor = self._tax_treatment(item)[1] if grand_total_basis else 1.0
+			if factor is None:
+				return None
+			discount += shares[id(item)] * factor
+		discount = flt(discount, self.doc.precision("discount_amount"))
+		self.doc.additional_discount_percentage = 0
+		self.doc.discount_amount = discount
+		self.doc.base_discount_amount = flt(
+			discount * self.doc.conversion_rate, self.doc.precision("base_discount_amount")
+		)
+		if not discount:
+			return {id(item): 0 for item in self._items}
+		return {
+			id(item): (
+				shares[id(item)] * total_for_discount_amount / (discount * flt(item.net_amount))
+				if flt(item.net_amount)
+				else 0
+			)
+			for item in self._items
+		}
+
 	def _tax_treatment(self, item) -> tuple:
 		"""``(key, gross factor)`` of ``item``'s taxes (framework#394, #395)."""
 		from erpnext.accounts.discount_exempt_rows import tax_treatment
 
 		item_tax_map = self._load_item_tax_rate(item.item_tax_rate)
-		return tax_treatment(self.doc.get("taxes"), lambda tax: self._get_tax_rate(tax, item_tax_map))
+		return tax_treatment(
+			self.doc.get("taxes"), lambda tax: self._get_tax_rate(tax, item_tax_map), self.doc.doctype
+		)
 
 	def _discount_not_movable(self, reason, exempt, weights):
 		"""Refuse the discount, or, where a refusal is impossible, book ``weights``.
@@ -1073,17 +1129,14 @@ class calculate_taxes_and_totals:
 		point-of-sale invoice (``is_pos``): the till has already taken the money, and
 		refusing the booking strands a paid sale. There it is booked with ``weights`` (the
 		same-tax move, or upstream's spread when even that is impossible) and, after the
-		submit commits, an Error Log titled ``DEPOSIT_UNDER_CREDIT_LOG`` states what the
-		deposits account is short. A till that knows the company's mode refuses before
-		payment, so this is the residual. Only a save or submit refuses (``_action``, as
+		submit commits, an Error Log states what the deposits account is short (or, in
+		``REFUSE`` mode, that a refused discount was taken). A till that knows the company's
+		mode refuses before payment, so this is the residual. A return is never refused:
+		its discount was the original's. Only a save or submit refuses (``_action``, as
 		upstream's own discount check); a mapping or preview books ``weights`` and the save
 		then refuses.
 		"""
-		from erpnext.accounts.discount_exempt_rows import (
-			BY_SETTING,
-			NO_SAME_TAX,
-			DiscountNotMovableError,
-		)
+		from erpnext.accounts.discount_exempt_rows import BY_SETTING, NO_SAME_TAX, REFUSAL_ERRORS
 
 		if reason == BY_SETTING:
 			message = _(
@@ -1097,40 +1150,124 @@ class calculate_taxes_and_totals:
 			message = _("This discount is larger than the products it applies to.")
 
 		if self.doc.get("is_pos"):
-			self._unmovable_on_pos = (message, exempt)
+			self._unmovable_on_pos = (message, exempt, reason)
+			return weights
+		if self.doc.get("is_return"):
 			return weights
 		if self.doc.get("_action"):
-			frappe.throw(message, exc=DiscountNotMovableError, title=_("Discount not applied"))
+			frappe.throw(message, exc=REFUSAL_ERRORS[reason], title=_("Discount not applied"))
 		return weights
 
-	def _log_deposit_under_credit(self, reason, exempt):
-		"""One Error Log per booked till sale whose deposit rows carry part of the discount.
+	def _log_deposit_under_credit(self, message, exempt, reason):
+		"""One Error Log per booked till sale the deposit rule could not keep whole.
 
 		Decided at submit (a save logs nothing, and a submit that recalculates more than
 		once registers one log); written after the commit, so a submit that fails later
 		and is rolled back, or retried, writes nothing for it (framework#395 L2).
+
+		- The deposit rows carry a share and the GL credits them net of it: the deposits
+		  account is short, so the log says by how much and how to correct it.
+		- With discount accounting, the GL credits the deposit rows in full and debits the
+		  whole discount to the discount account: nothing is short, and no advice is given
+		  (framework#395 C1).
+		- In ``REFUSE`` mode a paid sale with an order discount is logged either way: the
+		  discount was taken although the company refuses them (a stale till).
 		"""
 		from functools import partial
 
+		from frappe.utils import fmt_money
+
 		from erpnext.accounts.discount_exempt_rows import (
+			BY_SETTING,
+			REFUSED_DISCOUNT_TAKEN_LOG,
 			deposit_under_credit_message,
+			deposits_credited_in_full,
 			log_deposit_under_credit,
 		)
 
 		if self.doc.get("_action") != "submit" or self.doc.flags.get("deposit_under_credit_logged"):
 			return
 		rows = [item for item in self._items if id(item) in exempt]
-		if not flt(sum(flt(item.distributed_discount_amount) for item in rows)):
+		short = flt(sum(flt(item.distributed_discount_amount) for item in rows))
+		if short and not deposits_credited_in_full(self.doc):
+			log = (None, deposit_under_credit_message(self.doc, rows, self._items, message))
+		elif reason == BY_SETTING:
+			log = (
+				REFUSED_DISCOUNT_TAKEN_LOG,
+				_(
+					"{0} {1} (company {2}): a paid till sale carried an order discount of {3} although the Company's Order discount on deposits refuses order discounts beside container deposits. It was booked, and the deposits account is not short. Check that the till has its store settings up to date."
+				).format(
+					self.doc.doctype,
+					self.doc.name,
+					self.doc.company,
+					fmt_money(self.doc.discount_amount, currency=self.doc.currency),
+				),
+			)
+		else:
 			return
 		self.doc.flags.deposit_under_credit_logged = True
-		frappe.db.after_commit.add(
-			partial(
-				log_deposit_under_credit,
-				self.doc.doctype,
-				self.doc.name,
-				deposit_under_credit_message(self.doc, rows, self._items, reason),
-			)
+		title, text = log
+		args = (self.doc.doctype, self.doc.name, text) + ((title,) if title else ())
+		frappe.db.after_commit.add(partial(log_deposit_under_credit, *args))
+
+	def _exempt_row_line_discounts(self):
+		"""A deposit line takes no line discount of its own unless deposits share discounts.
+
+		PR-Foundry fork patch (framework#395 M6). A line discount on a deposit row
+		under-credits the deposits account exactly as an order discount share does, so
+		every mode except ``SHARE`` keeps it off: a Desk or Shop save is refused; a paid
+		till sale (``is_pos``) is booked and logged once, after the submit commits. Returns
+		copy their original and are left alone.
+		"""
+		from functools import partial
+
+		from frappe.utils import fmt_money
+
+		from erpnext.accounts.discount_exempt_rows import (
+			DEPOSIT_LINE_DISCOUNT_LOG,
+			SELLING_DOCTYPES,
+			SHARE,
+			DepositLineDiscountError,
+			discount_mode,
+			exempt_item_codes,
+			log_deposit_under_credit,
 		)
+
+		doc = self.doc
+		if doc.doctype not in SELLING_DOCTYPES or doc.get("is_return"):
+			return
+		discounted = [
+			item
+			for item in self._items
+			if flt(item.get("discount_percentage")) or flt(item.get("discount_amount"))
+		]
+		if not discounted:
+			return
+		codes = exempt_item_codes(item.item_code for item in discounted)
+		rows = [item for item in discounted if item.item_code in codes]
+		if not rows or discount_mode(doc.get("company")) == SHARE:
+			return
+		names = ", ".join(sorted({item.item_code for item in rows}))
+		if doc.get("is_pos"):
+			if doc.get("_action") != "submit" or doc.flags.get("deposit_line_discount_logged"):
+				return
+			doc.flags.deposit_line_discount_logged = True
+			short = sum(flt(item.price_list_rate) * flt(item.qty) - flt(item.amount) for item in rows)
+			text = _(
+				"{0} {1} (company {2}): the deposit line {3} was discounted by {4} on a paid till sale, so the deposits account is under-credited by that amount. What to do: post a Journal Entry crediting the deposits account {4} and debiting the account the products' income was booked to. PR-Foundry/framework#395."
+			).format(doc.doctype, doc.name, doc.company, names, fmt_money(short, currency=doc.currency))
+			frappe.db.after_commit.add(
+				partial(log_deposit_under_credit, doc.doctype, doc.name, text, DEPOSIT_LINE_DISCOUNT_LOG)
+			)
+			return
+		if doc.get("_action"):
+			frappe.throw(
+				_("A container deposit line can't take a discount: remove the discount from {0}.").format(
+					names
+				),
+				exc=DepositLineDiscountError,
+				title=_("Discount not applied"),
+			)
 
 	def get_total_for_discount_amount(self):
 		doc = self.doc
