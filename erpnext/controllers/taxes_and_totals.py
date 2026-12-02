@@ -1025,6 +1025,9 @@ class calculate_taxes_and_totals:
 
 				self.discount_amount_applied = True
 				self._calculate()
+				# PR-Foundry fork patch (framework#395 S1): a credit note's discount follows
+				# the gross its mirrored rows give back.
+				self._settle_return_discount()
 				# PR-Foundry fork patch (framework#394): a paid till sale whose deposit
 				# share could not move; now that the spread is booked, report what the
 				# deposits account is short.
@@ -1150,6 +1153,34 @@ class calculate_taxes_and_totals:
 			fmt_money(self.doc.discount_amount, currency=self.doc.currency),
 		)
 		frappe.db.after_commit.add(partial(log_deposit_under_credit, self.doc.doctype, self.doc.name, text))
+
+	def _settle_return_discount(self):
+		"""Settle a mirrored credit note's discount on what its rows give back (framework#395 S1).
+
+		The rows carry their own cumulative shares (``return_mirror``). Unless the note is
+		the final one, its discount becomes the gross those rows take off (the grand total
+		before the discount less the taxes' total after it), so ERPNext pins nothing to
+		Round Off; never beyond what is left of the original's discount, never above 0.
+		The final note keeps ``-D`` less the earlier notes, so the notes sum to exactly
+		``-D``. The rows' nets are already discounted, so recalculating keeps them.
+		"""
+		mirror = getattr(self, "_mirror", None)
+		if mirror is None or mirror.final or not flt(self.doc.discount_amount):
+			return
+		precision = self.doc.precision("discount_amount")
+		if self.doc.get("taxes"):
+			given = flt(self.grand_total_for_distributing_discount - self.doc.taxes[-1].total, precision)
+		else:
+			given = flt(sum(flt(item.distributed_discount_amount) for item in self._items), precision)
+		# MUTATION: keep the provisional discount -> intermediate notes absorb cents; red.
+		settled = min(max(given, mirror.remaining), 0.0)
+		if settled == flt(self.doc.discount_amount):
+			return
+		self.doc.discount_amount = settled
+		self.doc.base_discount_amount = flt(
+			settled * self.doc.conversion_rate, self.doc.precision("base_discount_amount")
+		)
+		self._calculate()
 
 	def _mirror_weights(self, mirror, total_for_discount_amount):
 		"""Weights that give each credit-note row exactly its mirrored target (framework#395 I1)."""

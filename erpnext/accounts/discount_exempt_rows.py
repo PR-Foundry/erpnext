@@ -194,15 +194,19 @@ class ReturnDiscountError(frappe.ValidationError):
 
 
 class ReturnMirror(NamedTuple):
-	"""How a traced credit note gives back its invoice's discount (framework#395 I1, N1).
+	"""How a traced credit note gives back its invoice's discount (framework#395 I1, N1, S1).
 
-	``discount`` is the original's discount scaled by the share of it returned (exactly
-	``-D`` on a full return); ``targets`` is each row's net share of it, in cents, keyed
-	by ``id()`` of the row.
+	``targets`` is each row's net share of it, in cents, keyed by ``id()`` of the row.
+	``discount`` is what is left of the original's discount (``remaining``), or 0 for a
+	note that adds no share; unless the note is ``final`` (it completes every row that
+	carried a share) the controller settles it on the gross the rows actually give back,
+	never beyond ``remaining`` and never above 0.
 	"""
 
 	discount: float
 	targets: dict
+	final: bool = False
+	remaining: float = 0.0
 
 
 def return_original(doc) -> frappe._dict | None:
@@ -234,23 +238,39 @@ def _return_original(doctype: str, name: str) -> frappe._dict | None:
 def return_mirror(doc, items, factor_of, precision: int) -> ReturnMirror | None:
 	"""The mirror for a credit note traced to an invoice with a deposit and a discount.
 
-	framework#395 N1, R1-R3. Only then: every other return is left exactly to upstream.
+	framework#395 N1, R1-R3, re-review 3 S1-S5. Only then: every other return is left
+	exactly to upstream.
 
-	- **Cumulative.** With F the gross share of the original's discount returned by the
-	  submitted credit notes against it plus this one (``factor_of(row)`` is a row's gross
-	  factor, 1 under a Net Total discount), this note's discount is
-	  ``flt(D x F) - (the earlier notes' discounts)``, and each row's target is
-	  ``flt(original share x cumulative qty / original qty) - (its earlier targets)``. So
-	  the last note lands exactly on ``-D`` and every row on its original share, whatever
-	  the split; a cancelled note does not count.
-	- **Placement.** The cents the rows' rounding leaves against the net the notes give
-	  back go on the largest row of a non-exempt item, so a deposit row takes exactly its
-	  own share (0 when the original's took none).
+	- **Each row on its own, cumulatively, in net** (S1). A row's target is
+	  ``flt(its original share x its cumulative returned qty / its original qty)`` less
+	  what earlier submitted notes (and earlier rows of this note on the same original
+	  row) gave back. A fully returned row lands exactly on its original share, whatever
+	  the split and whatever the other rows' tax rates. There is no cross-row remainder.
+	- **The note's discount follows from its rows.** A note that adds no share (a deposit
+	  alone, say) carries exactly 0 (S2). The note that completes every share-bearing row
+	  (``final``) takes what is left, ``-D`` less the earlier notes, so the notes sum to
+	  exactly ``-D``. Every other note is settled by the controller on the gross its rows
+	  actually give back (``_settle_return_discount``), so nothing reaches Round Off;
+	  until then it carries what is left, which only lets ERPNext place the rows' targets
+	  (it places row shares through a nonzero discount). The cents tax rounding leaves
+	  between the notes' own totals and the original's therefore land on the final note
+	  (at most two per earlier note): the rows win, the total stays exact. No gross
+	  fraction ``D x F`` is needed, so none can drift a cent (S2).
+	- **Never beyond what is left, never positive.** ``remaining`` is
+	  ``-D - (the earlier notes' discounts)``. With nothing left (an earlier note, say
+	  one made before this code, already took the whole discount, S5) the note takes
+	  none, and its rows none either: ERPNext places row shares only through a nonzero
+	  discount. With a discount of a few cents, tax rounding can make a note's rows give
+	  back more than is left: the note is held at what is left (the cent reaches Round
+	  Off), and a later note finds nothing left, so a row can end a cent off its share.
 	- **Only traced rows carry discount** (R3): a row not linked to an original row takes
 	  none. With no traced row at all, there is nothing to mirror (None: the caller plans
 	  the copied discount, and refuses or logs where it cannot be placed).
 	- **Net-based taxes only** (R2): with a tax row whose basis is not "On Net Total" (a
 	  compounding levy) a row's gross factor is unknown, so None (the exemption plan).
+	- **Submitted notes only.** A draft's figures are recomputed when it is submitted.
+	  Saving or submitting locks the original (S4), so two notes submitted together do
+	  not both read themselves as the first.
 	"""
 	original = return_original(doc)
 	if not original or not original.has_exempt_row or not flt(original.discount_amount):
@@ -263,7 +283,55 @@ def return_mirror(doc, items, factor_of, precision: int) -> ReturnMirror | None:
 	if any(factor is None for factor in factors.values()):
 		return None
 
-	prior_notes = frappe.get_all(
+	earlier = earlier_returns(doc, field, child_doctype)
+	zero = {id(item): 0.0 for item in items}
+
+	def share_at(source, qty):
+		return flt(source.distributed_discount_amount) * qty / flt(source.qty) if flt(source.qty) else 0.0
+
+	cumulative_qty = dict(earlier.qty)
+	for item in linked:
+		name = item.get(field)
+		cumulative_qty[name] = cumulative_qty.get(name, 0.0) + flt(item.qty)
+	if not any(flt(row.distributed_discount_amount) for row in original.rows.values()):
+		return None
+	final = all(
+		abs(flt(cumulative_qty.get(row.name, 0.0))) >= abs(flt(row.qty))
+		for row in original.rows.values()
+		if flt(row.distributed_discount_amount)
+	)
+	remaining = flt(-flt(original.discount_amount) - earlier.discount, precision)
+	if remaining >= 0:
+		return ReturnMirror(0.0, zero, final, remaining)
+
+	# Each row: its cumulative share (rounded once) less what earlier notes, and earlier
+	# rows of this note on the same original row, already gave back.
+	targets = dict(zero)
+	running_qty = dict(earlier.qty)
+	running_share = dict(earlier.share)
+	for item in linked:
+		name = item.get(field)
+		running_qty[name] = running_qty.get(name, 0.0) + flt(item.qty)
+		cumulative = flt(share_at(original.rows[name], running_qty[name]), precision)
+		targets[id(item)] = flt(cumulative - running_share.get(name, 0.0), precision)
+		running_share[name] = running_share.get(name, 0.0) + targets[id(item)]
+	if not any(targets.values()):
+		# S2: a note that adds no share (a deposit alone, say) gives back exactly 0. The
+		# final note still takes what is left, so the notes sum to exactly -D (its rows
+		# then carry none of it: the cent reaches Round Off).
+		return ReturnMirror(remaining if final else 0.0, zero, final, remaining)
+	return ReturnMirror(remaining, targets, final, remaining)
+
+
+def earlier_returns(doc, field: str, child_doctype: str) -> frappe._dict:
+	"""What the submitted credit notes against ``doc``'s original already gave back:
+	``discount`` (their sum), and per original row ``qty`` and ``share``.
+
+	A save or submit first locks the original's row (S4), as pos refunds do (pos#1061).
+	"""
+	if doc.get("_action") in ("save", "submit"):
+		frappe.db.get_value(doc.doctype, doc.return_against, "name", for_update=True)
+	notes = frappe.get_all(
 		doc.doctype,
 		filters={
 			"return_against": doc.return_against,
@@ -273,60 +341,19 @@ def return_mirror(doc, items, factor_of, precision: int) -> ReturnMirror | None:
 		},
 		fields=["name", "discount_amount"],
 	)
-	prior_qty, prior_share = {}, {}
-	if prior_notes:
-		for row in frappe.get_all(
-			child_doctype,
-			filters={"parent": ["in", [note.name for note in prior_notes]], "parenttype": doc.doctype},
-			fields=[field, "qty", "distributed_discount_amount"],
-		):
-			source = row.get(field)
-			prior_qty[source] = prior_qty.get(source, 0.0) + flt(row.qty)
-			prior_share[source] = prior_share.get(source, 0.0) + flt(row.distributed_discount_amount)
-	prior_discount = sum(flt(note.discount_amount) for note in prior_notes)
-
-	def share_at(source, qty):
-		return flt(source.distributed_discount_amount) * qty / flt(source.qty) if flt(source.qty) else 0.0
-
-	cumulative_qty = dict(prior_qty)
-	for item in linked:
-		name = item.get(field)
-		cumulative_qty[name] = cumulative_qty.get(name, 0.0) + flt(item.qty)
-	gross_original = sum(
-		flt(row.distributed_discount_amount) * factors[row.name] for row in original.rows.values()
-	)
-	if not gross_original:
-		return None
-	gross_cumulative = sum(
-		share_at(original.rows[name], qty) * factors[name] for name, qty in cumulative_qty.items()
-	)
-	fraction = gross_cumulative / gross_original  # exactly -1.0 once everything is back
-	discount = flt(flt(original.discount_amount) * fraction - prior_discount, precision)
-
-	# Each row: its cumulative share (rounded once) less what earlier notes, and earlier
-	# rows of this note on the same original row, already gave back.
-	targets = {id(item): 0.0 for item in items}
-	running_qty = dict(prior_qty)
-	running_share = dict(prior_share)
-	for item in linked:
-		name = item.get(field)
-		running_qty[name] = running_qty.get(name, 0.0) + flt(item.qty)
-		cumulative = flt(share_at(original.rows[name], running_qty[name]), precision)
-		targets[id(item)] = flt(cumulative - running_share.get(name, 0.0), precision)
-		running_share[name] = running_share.get(name, 0.0) + targets[id(item)]
-	if not discount:
-		return ReturnMirror(discount, {key: 0.0 for key in targets})
-
-	net_original = sum(flt(row.distributed_discount_amount) for row in original.rows.values())
-	given_back = sum(prior_share.values())
-	remainder = flt(flt(net_original * fraction, precision) - given_back - sum(targets.values()), precision)
-	if remainder:
-		codes = exempt_item_codes(item.item_code for item in linked)
-		carriers = [item for item in linked if item.item_code not in codes and targets[id(item)]]
-		if carriers:
-			largest = max(carriers, key=lambda item: abs(flt(item.net_amount)))
-			targets[id(largest)] = flt(targets[id(largest)] + remainder, precision)
-	return ReturnMirror(discount, targets)
+	earlier = frappe._dict(discount=0.0, qty={}, share={})
+	if not notes:
+		return earlier
+	earlier.discount = sum(flt(note.discount_amount) for note in notes)
+	for row in frappe.get_all(
+		child_doctype,
+		filters={"parent": ["in", [note.name for note in notes]], "parenttype": doc.doctype},
+		fields=[field, "qty", "distributed_discount_amount"],
+	):
+		source = row.get(field)
+		earlier.qty[source] = earlier.qty.get(source, 0.0) + flt(row.qty)
+		earlier.share[source] = earlier.share.get(source, 0.0) + flt(row.distributed_discount_amount)
+	return earlier
 
 
 def cross_rate_allowed(doc) -> bool:

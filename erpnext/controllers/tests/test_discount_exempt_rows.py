@@ -1482,12 +1482,11 @@ class TestReturnsRoundTwo(ExemptRowsTestCase):
 		with self.assertRaises(ReturnDiscountError):
 			credit.insert(ignore_permissions=True)
 
-	def test_a_partial_credit_notes_rounding_remainder_sits_on_one_product(self):
-		"""N1: two products and the jars, half of each product back. Each row's half-share
-		rounds to cents on its own; what that leaves over goes on the largest product row,
-		so the credit note gives back exactly the original's net discount times the share
-		returned, and the jars none. Mutation: drop the remainder (the halves' rounding
-		drifts the total by a cent)."""
+	def test_a_partial_credit_notes_rows_each_take_their_own_half(self):
+		"""N1, as re-ruled in re-review 3 (S1): two products and the jars, half of each
+		product back. Each row takes its own half-share, rounded on its own; there is no
+		cross-row remainder (a later note lands each row on its share), and the jars take
+		none. Mutation: put a remainder on the largest row."""
 		_exempt.add(self.deposit)
 		for discount in (5.02, 7.31, 9.99):
 			with self.subTest(discount=discount):
@@ -1500,15 +1499,19 @@ class TestReturnsRoundTwo(ExemptRowsTestCase):
 				credit = self._credit(si, qty={self.product: -1, self.other: -1, self.deposit: -1})
 				credit.insert(ignore_permissions=True)
 
-				returned = sum(flt(row.distributed_discount_amount) for row in credit.items)
-				self.assertEqual(flt(returned, 2), flt(-original / 2, 2))
+				self.assertTrue(original)
+				for code in (self.product, self.other):
+					self.assertEqual(
+						flt(self._row(credit, code).distributed_discount_amount),
+						flt(-flt(self._row(si, code).distributed_discount_amount) / 2, 2),
+						code,
+					)
 				self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
 				frappe.delete_doc("Sales Invoice", credit.name, force=True, ignore_permissions=True)
 
 
-class TestReturnsRoundThree(ExemptRowsTestCase):
-	"""framework#395 server re-review 2: R1 (cumulative credit notes), R2 (compounding
-	taxes), R3 (unlinked rows), R4 (purchase returns), R5 (till credit-note discount)."""
+class _ReturnNotes:
+	"""Submitted invoices and credit notes made the way Desk makes them."""
 
 	def _invoice(self, lines, **values):
 		si = self._doc("Sales Invoice", lines, apply_discount_on="Grand Total", **values)
@@ -1545,6 +1548,11 @@ class TestReturnsRoundThree(ExemptRowsTestCase):
 		for code in {row.item_code for row in si.items}:
 			given_back = sum(flt(self._row(note, code).distributed_discount_amount) for note in notes)
 			self.assertEqual(flt(given_back, 2), -flt(self._row(si, code).distributed_discount_amount))
+
+
+class TestReturnsRoundThree(_ReturnNotes, ExemptRowsTestCase):
+	"""framework#395 server re-review 2: R1 (cumulative credit notes), R2 (compounding
+	taxes), R3 (unlinked rows), R4 (purchase returns), R5 (till credit-note discount)."""
 
 	def test_two_half_credit_notes_give_back_exactly_the_discount(self):
 		"""R1: D = 5.03 in two halves: each on its own rounds to 2.52 (5.04 in all).
@@ -1674,3 +1682,361 @@ class TestReturnsRoundThree(ExemptRowsTestCase):
 
 		self.assertEqual(self._pending_titles(), [DEPOSIT_UNDER_CREDIT_LOG])
 		self.assertIn("had no discount", self._pending_logs()[0].args[2])
+
+
+class TestReturnsRoundFour(_ReturnNotes, ExemptRowsTestCase):
+	"""framework#395 server re-review 3: S1 (each row cumulative on its own), S2 (round the
+	cumulative figure first), S3 (a row finished early), S4 (the original locked), S5 (a
+	credit note made before this code)."""
+
+	def _submitted(self, si, qty):
+		credit = self._credit(si, qty=qty, keep=set(qty))
+		credit.insert(ignore_permissions=True)
+		credit.submit()
+		return credit
+
+	def _round_off(self, doc) -> float:
+		account = frappe.get_cached_value("Company", self.company, "round_off_account")
+		posted = frappe.get_all(
+			"GL Entry",
+			filters={"voucher_no": doc.name, "account": account, "is_cancelled": 0},
+			fields=["debit", "credit"],
+		)
+		return flt(sum(flt(row.debit) - flt(row.credit) for row in posted), 2)
+
+	def test_mixed_rates_uneven_notes_land_every_row_on_its_share(self):
+		"""S1, the reviewer's case: 60 at 5% and 59.94 at 0% with two jars, D = 45.80,
+		returned as {4, 1, 1 jar} then {2, 5, 1 jar}. Each row lands exactly on its own
+		share, the first note posts nothing to Round Off, and the notes sum to -D.
+		Mutation: bring back the cross-row remainder (a gross fraction of a net total)."""
+		self.deposit = self._taxed_item("Jar Deposit 0", DEPOSIT_RATE, self.zero_template)
+		_exempt.add(self.deposit)
+		five = self._taxed_item("Ten 5", 10, self.five_template)
+		zero = self._taxed_item("Nine 0", 9.99, self.zero_template)
+		si = self._invoice(
+			[(five, 6), (zero, 6), (self.deposit, 2)], discount_amount=45.80, taxes=self._tax_rows()
+		)
+		first = self._submitted(si, {five: -4, zero: -1, self.deposit: -1})
+		second = self._submitted(si, {five: -2, zero: -5, self.deposit: -1})
+
+		self.assertEqual(self._round_off(first), 0)
+		self.assertEqual(flt(flt(first.discount_amount) + flt(second.discount_amount), 2), -45.80)
+		for code in (five, zero, self.deposit):
+			given = flt(self._row(first, code).distributed_discount_amount) + flt(
+				self._row(second, code).distributed_discount_amount
+			)
+			self.assertEqual(flt(given, 2), -flt(self._row(si, code).distributed_discount_amount), code)
+
+	def test_a_deposit_only_note_in_between_carries_no_discount(self):
+		"""S2, the reviewer's case: 2 x 10 at 15% and two jars, D = 4.63; one product and
+		one jar back, then one jar alone, then the last product. The jar-only note adds no
+		share, so it carries exactly 0 (not +0.01) and its jar is refunded at 7.
+		Mutation: round D x F - earlier together."""
+		_exempt.add(self.deposit)
+		ten = self._item(f"_Test 394 Ten {self.tag}", 10)
+		si = self._invoice([(ten, 2), (self.deposit, 2)], discount_amount=4.63, taxes=self._tax_rows())
+		first = self._submitted(si, {ten: -1, self.deposit: -1})
+		jar = self._submitted(si, {self.deposit: -1})
+		last = self._submitted(si, {ten: -1})
+
+		self.assertEqual(flt(jar.discount_amount), 0)
+		self.assertEqual(flt(jar.grand_total), flt(-DEPOSIT_RATE * 1.15, 2))
+		self.assertEqual(
+			flt(flt(first.discount_amount) + flt(jar.discount_amount) + flt(last.discount_amount), 2), -4.63
+		)
+		self.assertEqual(self._round_off(first), 0)
+
+	def test_a_row_finished_in_an_earlier_note_keeps_its_own_share(self):
+		"""S3, one rate: the yoghurt comes back whole in the first note beside one bread,
+		the rest of the bread later. Each row ends on its own share and the first note
+		posts nothing to Round Off. Mutation: bring back the cross-row remainder."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 2), (self.other, 3), (self.deposit, 2)],
+			discount_amount=7.31,
+			taxes=self._tax_rows(),
+		)
+		first = self._submitted(si, {self.product: -2, self.other: -1, self.deposit: -1})
+		second = self._submitted(si, {self.other: -2, self.deposit: -1})
+
+		self.assertEqual(
+			flt(self._row(first, self.product).distributed_discount_amount),
+			-flt(self._row(si, self.product).distributed_discount_amount),
+		)
+		self.assertEqual(self._round_off(first), 0)
+		notes = [first, second]
+		self.assertEqual(flt(sum(flt(note.discount_amount) for note in notes), 2), -7.31)
+		for row in si.items:
+			given = sum(
+				flt(line.distributed_discount_amount)
+				for note in notes
+				for line in note.items
+				if line.sales_invoice_item == row.name
+			)
+			self.assertEqual(flt(given, 2), -flt(row.distributed_discount_amount), row.item_code)
+
+	def test_submitting_a_mirrored_note_locks_the_original(self):
+		"""S4: as pos refunds do, the original's row is read FOR UPDATE before the earlier
+		notes are counted. Mutation: drop the lock."""
+		_exempt.add(self.deposit)
+		si = self._invoice(
+			[(self.product, 2), (self.deposit, 2)], discount_amount=5.03, taxes=self._tax_rows()
+		)
+		credit = self._credit(si, qty={self.product: -1, self.deposit: -1})
+		with patch.object(frappe.db, "get_value", wraps=frappe.db.get_value) as get_value:
+			credit.insert(ignore_permissions=True)
+			credit.submit()
+		locked = [
+			c
+			for c in get_value.call_args_list
+			if c.args[:2] == ("Sales Invoice", si.name) and c.kwargs.get("for_update")
+		]
+		self.assertTrue(locked)
+
+	def test_a_credit_note_from_before_this_code_then_a_new_partial_one(self):
+		"""S5: an earlier credit note took the whole copied discount (upstream, before this
+		code). The next partial note has nothing left to give back: it carries 0, never a
+		positive discount, and the two sum to -D. Mutation: drop the "nothing left" check."""
+		from erpnext.accounts import discount_exempt_rows
+
+		_exempt.add(self.deposit)
+		si = self._invoice([(self.product, 3), (self.deposit, 3)], discount_amount=9, taxes=self._tax_rows())
+		with patch.object(discount_exempt_rows, "return_mirror", return_value=None):
+			legacy = self._submitted(si, {self.product: -1, self.deposit: -1})
+		self.assertEqual(flt(legacy.discount_amount), -9)
+
+		later = self._submitted(si, {self.product: -1, self.deposit: -1})
+
+		self.assertLessEqual(flt(later.discount_amount), 0)
+		self.assertEqual(flt(flt(legacy.discount_amount) + flt(later.discount_amount), 2), -9)
+
+
+class TestReturnMirrorProperty(ExemptRowsTestCase):
+	"""framework#395 re-review 3: the reviewer's simulation (scratchpad sim395), ported to
+	the real controller. A seeded sample of 2,000 baskets (one or two products at 15% or
+	0%, two jar deposits, the original under same_tax or move_vat), each returned as
+	halves, thirds, 1+1+1, 1/3 + 2/3 or a random split. Each credit note is an unsaved
+	Sales Invoice calculated by ``calculate_taxes_and_totals``; the original and the
+	earlier notes are fed from memory, as the database would.
+
+	Asserted per case: no note positive, no note beyond what is left, every row ends
+	exactly on its original share, the notes sum to exactly -D (one case in six with a
+	discount of a few cents), nothing reaches Round Off
+	on any note but the final one (the note that completes every share-bearing row), and
+	the final one absorbs, beyond what the original itself absorbed, at most two cents
+	per earlier note: the cents tax rounding leaves between the per-note totals and the
+	original (see ``return_mirror``). The rows win, the total stays exact, and those
+	cents land on the final note. One exception, counted and limited to a discount of a
+	few cents: the rows can give back all that is left before the last share is back
+	(the note is held at what is left, any excess reaches Round Off), and the later rows
+	then end a cent short."""
+
+	CASES = 2000
+	SEED = 395
+	PRICES = (9.99, 10, 13.33, 45, 7.5)
+	SPLITS = ("halves", "thirds", "ones", "third_two_thirds", "random")
+
+	def _sales_invoice(self, rows, **values):
+		doc = frappe.new_doc("Sales Invoice")
+		doc.update(
+			{
+				"company": self.company,
+				"customer": self.customer,
+				"currency": self.currency,
+				"conversion_rate": 1,
+				"plc_conversion_rate": 1,
+				"posting_date": nowdate(),
+				"apply_discount_on": "Grand Total",
+				"taxes": self._tax_rows(),
+				**values,
+			}
+		)
+		for row in rows:
+			doc.append("items", {"conversion_factor": 1, "uom": "Nos", "stock_uom": "Nos", **row})
+		doc.calculate_taxes_and_totals()
+		return doc
+
+	@staticmethod
+	def _split(rng, qty, how):
+		if how == "halves":
+			parts = [qty // 2, qty - qty // 2]
+		elif how == "thirds":
+			parts = [qty // 3, qty // 3, qty - 2 * (qty // 3)]
+		elif how == "ones":
+			parts = [min(1, qty), min(1, max(qty - 1, 0)), max(qty - 2, 0)]
+		elif how == "third_two_thirds":
+			parts = [qty // 3, qty - qty // 3]
+		else:
+			parts, left = [], qty
+			for _ in range(2):
+				take = rng.randint(0, left)
+				parts.append(take)
+				left -= take
+			parts.append(left)
+		return parts
+
+	def _case(self, rng, zero_rated):
+		from erpnext.accounts import discount_exempt_rows
+
+		mode = rng.choice((SAME_TAX, MOVE_VAT))
+		self._set_mode(mode)
+		zero_rate = json.dumps({self.tax_account: 0})
+		lines = []
+		for code, item_tax_rate in ((self.product, "{}"), (self.other, zero_rate if zero_rated else "{}")):
+			if code == self.other and rng.random() < 0.3:
+				continue
+			qty, price = rng.randint(1, 6), rng.choice(self.PRICES)
+			lines.append(
+				{
+					"item_code": code,
+					"qty": qty,
+					"rate": price,
+					"price_list_rate": price,
+					"item_tax_rate": item_tax_rate,
+				}
+			)
+		lines.append(
+			{
+				"item_code": self.deposit,
+				"qty": 2,
+				"rate": DEPOSIT_RATE,
+				"price_list_rate": DEPOSIT_RATE,
+				"item_tax_rate": zero_rate,
+			}
+		)
+		products = sum(line["qty"] * line["rate"] for line in lines[:-1])
+		# One case in six a discount of a few cents: tax rounding can then make a note's
+		# rows give back more than is left of it.
+		top = 0.1 if rng.random() < 1 / 6 else 0.5 * products
+		discount = flt(rng.uniform(0.01, top), 2)
+		original = self._sales_invoice(lines, discount_amount=discount)
+		for i, row in enumerate(original.items):
+			row.name = f"PROP-{i}"
+		source = frappe._dict(
+			discount_amount=flt(original.discount_amount),
+			apply_discount_on="Grand Total",
+			has_exempt_row=True,
+			rows={
+				row.name: frappe._dict(
+					name=row.name,
+					item_code=row.item_code,
+					qty=row.qty,
+					distributed_discount_amount=row.distributed_discount_amount,
+					item_tax_rate=row.item_tax_rate,
+					net_amount=row.net_amount,
+				)
+				for row in original.items
+			},
+		)
+
+		how = rng.choice(self.SPLITS)
+		splits = {row.name: self._split(rng, int(row.qty), how) for row in original.items}
+		notes = [
+			{name: parts[k] for name, parts in splits.items() if k < len(parts) and parts[k]}
+			for k in range(3)
+		]
+		notes = [note for note in notes if note]
+
+		earlier = frappe._dict(discount=0.0, qty={}, share={})
+		outcome = []
+		with (
+			patch.object(discount_exempt_rows, "return_original", return_value=source),
+			patch.object(
+				discount_exempt_rows, "earlier_returns", create=True, side_effect=lambda *a: earlier
+			),
+		):
+			for note in notes:
+				remaining = flt(-discount - earlier.discount, 2)
+				rows = []
+				for row in original.items:
+					if row.name in note:
+						rows.append(
+							{
+								"item_code": row.item_code,
+								"qty": -note[row.name],
+								"rate": row.rate,
+								"price_list_rate": row.price_list_rate,
+								"item_tax_rate": row.item_tax_rate,
+								"sales_invoice_item": row.name,
+							}
+						)
+				credit = self._sales_invoice(
+					rows, is_return=1, return_against="PROP-ORIGINAL", discount_amount=-discount
+				)
+				outcome.append((credit, remaining))
+				earlier = frappe._dict(
+					discount=flt(earlier.discount + flt(credit.discount_amount), 2),
+					qty=dict(earlier.qty),
+					share=dict(earlier.share),
+				)
+				for row in credit.items:
+					name = row.sales_invoice_item
+					earlier.qty[name] = earlier.qty.get(name, 0.0) + flt(row.qty)
+					earlier.share[name] = flt(
+						earlier.share.get(name, 0.0) + flt(row.distributed_discount_amount), 2
+					)
+		return (
+			original,
+			outcome,
+			earlier,
+			f"{mode} {how} D={discount} rows={[(r.item_code[-12:], r.qty, r.rate) for r in original.items]}",
+		)
+
+	def test_two_thousand_seeded_credit_note_sets(self):
+		import random
+
+		rng = random.Random(self.SEED)
+		failures, drift, exhausted = [], {}, 0
+		for n in range(self.CASES):
+			original, outcome, earlier, label = self._case(rng, zero_rated=n % 2 == 1)
+			discount = flt(original.discount_amount)
+			bearing = {row.name: row.qty for row in original.items if flt(row.distributed_discount_amount)}
+			returned, final, early = {}, None, False
+			problems = []
+			for k, (credit, remaining) in enumerate(outcome):
+				for row in credit.items:
+					returned[row.sales_invoice_item] = returned.get(row.sales_invoice_item, 0) - flt(row.qty)
+				if final is None and all(returned.get(name, 0) >= qty for name, qty in bearing.items()):
+					final = k
+				given = flt(credit.discount_amount)
+				absorbed = self._absorbed(credit)
+				if given > 0:
+					problems.append(f"note {k} positive {given}")
+				if given < remaining:
+					problems.append(f"note {k} {given} beyond the {remaining} left")
+				if k == final:
+					# A credit note mirrors its original with the opposite sign. Each earlier
+					# note rounds its tax twice (before and after the discount): at most a
+					# cent each, gathered on the final note.
+					beyond = flt(absorbed + self._absorbed(original), 2)
+					drift[(k + 1, beyond)] = drift.get((k + 1, beyond), 0) + 1
+					if abs(beyond) > 0.02 * k:
+						problems.append(
+							f"final note absorbed {absorbed}, the original {self._absorbed(original)}"
+						)
+				elif absorbed and given != remaining:
+					problems.append(f"note {k} absorbed {absorbed}")
+				if final is None and flt(given - remaining, 2) == 0:
+					# The rows gave back all that was left before every share was back:
+					# possible only for a discount of a few cents (see return_mirror).
+					early = True
+			if early:
+				exhausted += 1
+				if discount > 0.1:
+					problems.append("the discount ran out before the last share came back")
+			if earlier.discount != -discount:
+				problems.append(f"total {earlier.discount} != -{discount}")
+			for row in original.items:
+				if not early and flt(earlier.share.get(row.name, 0.0), 2) != -flt(
+					row.distributed_discount_amount
+				):
+					problems.append(
+						f"{row.name} ends at {earlier.share.get(row.name)}, share {row.distributed_discount_amount}"
+					)
+			if problems:
+				failures.append(f"{n} {label}: {'; '.join(problems)}")
+		print(f"\n{self.CASES} cases, {len(failures)} failing; the discount ran out early in {exhausted}")
+		print(
+			"(notes to the final one, its Round Off beyond the original's own): count", sorted(drift.items())
+		)
+		self.assertEqual(failures[:20], [], f"{len(failures)} failing cases")
