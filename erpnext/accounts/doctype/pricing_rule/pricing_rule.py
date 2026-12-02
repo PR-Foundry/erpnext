@@ -534,7 +534,12 @@ def get_pricing_rule_for_item(args, doc=None, for_validate=False):
 		}
 	)
 
-	if args.ignore_pricing_rule or not args.item_code:
+	# PR-Foundry fork patch (framework#394): a row whose item an app exempts (a
+	# returnable deposit) gets no Pricing Rule, as if ignore_pricing_rule were set
+	# for this row alone. See erpnext/accounts/discount_exempt_rows.py.
+	from erpnext.accounts.discount_exempt_rows import is_exempt_item
+
+	if args.ignore_pricing_rule or not args.item_code or is_exempt_item(args.item_code):
 		if frappe.db.exists(args.doctype, args.name) and args.get("pricing_rules"):
 			item_details = remove_pricing_rule_for_item(
 				args.get("pricing_rules"),

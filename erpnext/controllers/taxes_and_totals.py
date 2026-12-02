@@ -965,13 +965,27 @@ class calculate_taxes_and_totals:
 				self.discount_amount_applied = True
 				return
 
+			# PR-Foundry fork patch (framework#394): exempt rows take no share; the
+			# others carry the whole discount over their own part of the base. The
+			# discount itself (and so every total) is unchanged.
 			total_for_discount_amount = self.get_total_for_discount_amount()
+			exempt = self.discount_exempt_rows()
+			if exempt:
+				share = self.discountable_share(exempt)
+				if share and abs(flt(self.doc.discount_amount)) <= abs(total_for_discount_amount * share):
+					total_for_discount_amount *= share
+				else:
+					# The other rows cannot carry it without going below zero:
+					# spread it as upstream does.
+					exempt = set()
 			net_total = 0
 			expected_net_total = 0
 
 			if total_for_discount_amount:
 				# calculate item amount after Discount Amount
 				for item in self._items:
+					if id(item) in exempt:
+						continue
 					distributed_amount = (
 						flt(self.doc.discount_amount) * item.net_amount / total_for_discount_amount
 					)
@@ -1009,6 +1023,24 @@ class calculate_taxes_and_totals:
 				self._calculate()
 		else:
 			self.doc.base_discount_amount = 0
+
+	def discount_exempt_rows(self) -> set[int]:
+		"""``id()`` of the rows an app exempts from order discounts (framework#394)."""
+		from erpnext.accounts.discount_exempt_rows import exempt_item_codes
+
+		codes = exempt_item_codes(item.item_code for item in self._items)
+		return {id(item) for item in self._items if item.item_code in codes}
+
+	def discountable_share(self, exempt: set[int]) -> float:
+		"""The non-exempt rows' share of the net total (framework#394).
+
+		The discount base (net total, or grand total less actual taxes) is scaled by
+		it, the same pro rata ERPNext already spreads the discount by.
+		"""
+		if not self.doc.net_total:
+			return 0
+		exempt_net = sum(flt(item.net_amount) for item in self._items if id(item) in exempt)
+		return (flt(self.doc.net_total) - exempt_net) / flt(self.doc.net_total)
 
 	def get_total_for_discount_amount(self):
 		doc = self.doc
