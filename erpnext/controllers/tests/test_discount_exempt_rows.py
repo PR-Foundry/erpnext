@@ -1877,7 +1877,7 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 			parts.append(left)
 		return parts
 
-	def _case(self, rng, zero_rated):
+	def _case(self, rng, zero_rated, fixed=None):
 		from erpnext.accounts import discount_exempt_rows
 
 		mode = rng.choice((SAME_TAX, MOVE_VAT))
@@ -1913,6 +1913,21 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 		# rows give back more than is left of it.
 		top = 0.1 if rng.random() < 1 / 6 else 0.5 * products
 		discount = flt(rng.uniform(0.01, top), 2)
+		if fixed:
+			# One case replayed exactly (a named test), the sample's draws left as they were.
+			mode, on, discount = fixed["mode"], fixed["on"], fixed["discount"]
+			self._set_mode(mode)
+			taxes = self._tax_rows(inclusive=fixed["inclusive"])
+			lines = [
+				{
+					"item_code": code,
+					"qty": qty,
+					"rate": price,
+					"price_list_rate": price,
+					"item_tax_rate": zero_rate if untaxed else "{}",
+				}
+				for code, qty, price, untaxed in fixed["lines"]
+			] + [lines[-1]]
 		original = self._sales_invoice(lines, discount_amount=discount, apply_discount_on=on, taxes=taxes)
 		for i, row in enumerate(original.items):
 			row.name = f"PROP-{i}"
@@ -1933,7 +1948,7 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 			},
 		)
 
-		how = rng.choice(self.SPLITS)
+		how = fixed["how"] if fixed else rng.choice(self.SPLITS)
 		splits = {row.name: self._split(rng, int(row.qty), how) for row in original.items}
 		notes = [
 			{name: parts[k] for name, parts in splits.items() if k < len(parts) and parts[k]}
@@ -1991,6 +2006,56 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 			f"{mode} {on} {'inclusive' if taxes[0]['included_in_print_rate'] else 'exclusive'} {how} D={discount} rows={[(r.item_code[-12:], r.qty, r.rate) for r in original.items]}",
 		)
 
+	def test_a_tax_included_note_settled_to_no_discount_shows_no_discounted_row(self):
+		"""U2, case 1074 of the sample: tax included in the price, D = 0.04, returned in
+		halves. The first note's back-out leaves its rows nothing to give back, so it
+		settles to no discount; its rows then carry no share either (the next note gives
+		the cent back). Mutation: keep the rows' shares when the settle reaches 0."""
+		import random
+
+		fixed = {
+			"mode": MOVE_VAT,
+			"on": "Grand Total",
+			"inclusive": True,
+			"discount": 0.04,
+			"how": "halves",
+			"lines": [(self.product, 6, 10, False), (self.other, 2, 45, False)],
+		}
+		original, outcome, earlier, _label = self._case(random.Random(0), zero_rated=False, fixed=fixed)
+		first = outcome[0][0]
+
+		self.assertEqual(flt(first.discount_amount), 0)
+		self.assertEqual(
+			[flt(row.distributed_discount_amount) for row in first.items], [0] * len(first.items)
+		)
+		self.assertEqual(earlier.discount, -0.04)
+		for row in original.items:
+			self.assertEqual(flt(earlier.share.get(row.name, 0.0), 2), -flt(row.distributed_discount_amount))
+		# Undiscounted through and through: its rows' nets and totals are those of the same
+		# rows with no discount at all. Mutation: zero the shares but keep the nets.
+		from erpnext.accounts import discount_exempt_rows
+
+		with patch.object(discount_exempt_rows, "return_mirror", return_value=None):
+			plain = self._sales_invoice(
+				[
+					{
+						"item_code": row.item_code,
+						"qty": row.qty,
+						"rate": row.rate,
+						"price_list_rate": row.price_list_rate,
+						"item_tax_rate": row.item_tax_rate,
+					}
+					for row in first.items
+				],
+				is_return=1,
+				discount_amount=0,
+				taxes=self._tax_rows(inclusive=True),
+			)
+		self.assertEqual(
+			[flt(row.net_amount) for row in first.items], [flt(row.net_amount) for row in plain.items]
+		)
+		self.assertEqual(flt(first.grand_total), flt(plain.grand_total))
+
 	def test_two_thousand_seeded_credit_note_sets(self):
 		import random
 
@@ -2024,12 +2089,24 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 					expected = flt(shares - original_gap, 2) if k == final else shares
 					if given != expected:
 						problems.append(f"note {k} discount {given} != {expected} (its rows' {shares})")
+				if not given and shares:
+					# U2: a note with no discount shows no discounted row.
+					problems.append(f"note {k} has no discount but its rows carry {shares}")
 				if inclusive:
 					# Tax included in the price: ERPNext's own back-out pins up to 0.05 per
 					# document to Round Off (adjust_grand_total_for_inclusive_tax), with or
 					# without a discount; the money invariants are checked as for any case.
 					inclusive_round_off[absorbed] = inclusive_round_off.get(absorbed, 0) + 1
-					if abs(absorbed) > 0.05:
+					# U1: the back-out difference before ERPNext's cap. Past 0.05 ERPNext
+					# stops pinning and the absorbed figure reads 0 on a wrong grand total;
+					# here it must be within the cap and be exactly what was absorbed.
+					# Under Net Total the discount is a net figure, never pinned to total - D:
+					# there only the 0.05 bound applies.
+					if credit.apply_discount_on == "Grand Total":
+						raw = flt(flt(credit.total) - flt(credit.taxes[-1].total) - given, 2)
+						if abs(raw) > 0.05 or absorbed != raw:
+							problems.append(f"note {k} back-out difference {raw}, absorbed {absorbed}")
+					elif abs(absorbed) > 0.05:
 						problems.append(f"note {k} absorbed {absorbed} with tax included in the price")
 				elif k == final:
 					# A credit note mirrors its original with the opposite sign. Each earlier
@@ -2043,6 +2120,14 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 						)
 				elif absorbed and given != remaining:
 					problems.append(f"note {k} absorbed {absorbed}")
+				if (
+					final is None
+					and not given
+					and any(row.sales_invoice_item in bearing for row in credit.items)
+				):
+					# U2: a few-cent share the back-out left nothing of: the note gives none,
+					# and a row it returned last then ends a cent short (the total stays -D).
+					early = True
 				if final is None and flt(given - remaining, 2) == 0:
 					# The rows gave back all that was left before every share was back:
 					# possible only for a discount of a few cents (see return_mirror).
@@ -2053,10 +2138,22 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 					problems.append("the discount ran out before the last share came back")
 			if earlier.discount != -discount:
 				problems.append(f"total {earlier.discount} != -{discount}")
+			refunded = flt(sum(flt(credit.grand_total) for credit, _left in outcome), 2)
+			if (
+				inclusive
+				and original.apply_discount_on == "Grand Total"
+				and refunded != -flt(original.grand_total)
+			):
+				# U1: under a Grand Total discount every pinned note's grand total is its
+				# amounts less its discount, and the amounts split exactly, so the refunds
+				# add up to what was paid, to the cent.
+				problems.append(f"refunded {refunded}, paid {original.grand_total}")
 			for row in original.items:
-				if not early and flt(earlier.share.get(row.name, 0.0), 2) != -flt(
-					row.distributed_discount_amount
-				):
+				off = abs(
+					flt(flt(earlier.share.get(row.name, 0.0), 2) + flt(row.distributed_discount_amount), 2)
+				)
+				# Exact, or a cent at most where a few-cent discount ran out early.
+				if off > (0.01 if early else 0):
 					problems.append(
 						f"{row.name} ends at {earlier.share.get(row.name)}, share {row.distributed_discount_amount}"
 					)

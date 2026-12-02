@@ -1191,6 +1191,13 @@ class calculate_taxes_and_totals:
 		self.doc.base_discount_amount = flt(
 			settled * self.doc.conversion_rate, self.doc.precision("base_discount_amount")
 		)
+		if not settled:
+			# Nothing given back (tax included in the price can back out more than a
+			# share of a few cents): an undiscounted note, its rows undiscounted too, and
+			# the next note gives the share back (framework#395 re-review 5, U2).
+			self.discount_amount_applied = False
+			for item in self._items:
+				item.distributed_discount_amount = 0
 		self._calculate()
 
 	def _mirror_weights(self, mirror, total_for_discount_amount):
