@@ -1233,9 +1233,9 @@ class calculate_taxes_and_totals:
 		submit commits, an Error Log states what the deposits account is short (or, in
 		``REFUSE`` mode, that a refused discount was taken). A till that knows the company's
 		mode refuses before payment, so this is the residual. A return is never refused:
-		its discount was the original's. Only a save or submit refuses (``_action``, as
-		upstream's own discount check); a mapping or preview books ``weights`` and the save
-		then refuses.
+		its discount was the original's. Only a recalculation the document is stored with
+		refuses (``_recalculation_is_booked``: a save or submit, or Update Items on a
+		submitted order); a mapping or preview books ``weights`` and the save then refuses.
 		"""
 		from erpnext.accounts.discount_exempt_rows import BY_SETTING, NO_SAME_TAX, REFUSAL_ERRORS
 
@@ -1253,9 +1253,20 @@ class calculate_taxes_and_totals:
 		if self.doc.get("is_pos"):
 			self._unmovable_on_pos = (message, exempt, reason)
 			return weights
-		if self.doc.get("_action"):
+		if self._recalculation_is_booked():
 			frappe.throw(message, exc=REFUSAL_ERRORS[reason], title=_("Discount not applied"))
 		return weights
+
+	def _recalculation_is_booked(self) -> bool:
+		"""Whether this recalculation is what the document will be stored with (framework#395).
+
+		A save or submit (``_action``, as upstream's own discount check), or any
+		recalculation of a submitted document: Desk's Update Items reloads a submitted order
+		(no ``_action``), recalculates it, then saves it after submit, and that save does
+		not recalculate (release review C1). A mapping or a preview of a draft is neither:
+		it books nothing, and its own save refuses later.
+		"""
+		return bool(self.doc.get("_action")) or self.doc.docstatus == 1
 
 	def _log_deposit_under_credit(self, message, exempt, reason):
 		"""One Error Log per booked till sale the deposit rule could not keep whole.
@@ -1365,7 +1376,7 @@ class calculate_taxes_and_totals:
 				partial(log_deposit_under_credit, doc.doctype, doc.name, text, DEPOSIT_LINE_DISCOUNT_LOG)
 			)
 			return
-		if doc.get("_action"):
+		if self._recalculation_is_booked():
 			frappe.throw(
 				_("A container deposit line can't take a discount: remove the discount from {0}.").format(
 					names

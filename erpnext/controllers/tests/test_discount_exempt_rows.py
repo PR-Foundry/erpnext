@@ -2238,3 +2238,115 @@ class TestReturnsRoundFive(_ReturnNotes, ExemptRowsTestCase):
 		self.assertEqual(flt(later.discount_amount), 0)
 		self.assertEqual([flt(row.distributed_discount_amount) for row in later.items], [0, 0])
 		self.assertEqual(self._absorbed(later), 0)
+
+
+class TestUpdateItemsOnASubmittedOrder(ExemptRowsTestCase):
+	"""framework#395 release review C1: Desk's Update Items on a submitted Sales Order
+	recalculates the reloaded order (no ``_action``) and then saves it after submit, which
+	does not recalculate. A refusal that waited for ``_action`` never came: the deposit row
+	took a share of the order discount, silently, and the invoice made from the order
+	copied it (the deposits account under-credited)."""
+
+	def _submitted_order(self, lines, **values):
+		so = self._order(lines, taxes=self._tax_rows(), apply_discount_on="Grand Total", **values)
+		so.submit()
+		return so
+
+	def _update_items(self, so, changes=(), added=()):
+		"""Update Items as Desk sends it: every kept row, with ``changes`` (item code -> fields)
+		applied, plus ``added`` (item code, qty, rate) as new rows."""
+		from erpnext.accounts.services.child_item_update import update_child_qty_rate
+
+		rows = []
+		for row in so.items:
+			data = {
+				"docname": row.name,
+				"item_code": row.item_code,
+				"qty": row.qty,
+				"rate": row.rate,
+				"uom": row.uom,
+				"conversion_factor": row.conversion_factor,
+				"delivery_date": row.delivery_date,
+				"warehouse": row.warehouse,
+			}
+			data.update(dict(changes).get(row.item_code, {}))
+			rows.append(data)
+		for code, qty, rate in added:
+			rows.append(
+				{
+					"item_code": code,
+					"qty": qty,
+					"rate": rate,
+					"uom": "Nos",
+					"conversion_factor": 1,
+					"delivery_date": so.delivery_date,
+					"warehouse": so.items[0].warehouse,
+				}
+			)
+		_clear_request_cache()
+		update_child_qty_rate("Sales Order", json.dumps(rows), so.name)
+		return frappe.get_doc("Sales Order", so.name)
+
+	def _vat_free_deposit(self) -> str:
+		code = self._taxed_item(
+			f"Jar Deposit 0 {frappe.generate_hash(length=4)}", DEPOSIT_RATE, self.zero_template
+		)
+		_exempt.add(code)
+		return code
+
+	def test_adding_a_vat_free_deposit_whose_share_cannot_move_is_refused(self):
+		"""C1, same-tax mode: a VAT-free deposit joins 15% products under a Grand Total
+		discount, so no product shares its tax: a fresh save refuses this (NO_SAME_TAX), and
+		so must Update Items. Mutation: refuse only when ``_action`` is set."""
+		self._set_mode(SAME_TAX)
+		deposit = self._vat_free_deposit()
+		so = self._submitted_order([(self.product, 2), (self.other, 1)], discount_amount=9)
+
+		with self.assertRaises(DiscountNotMovableError) as refused:
+			self._update_items(so, added=[(deposit, 2, DEPOSIT_RATE)])
+
+		self.assertEqual(refused.exception.reason, NO_SAME_TAX)
+
+	def test_refuse_mode_refuses_a_deposit_added_beside_an_order_discount(self):
+		"""C1, refuse mode: an order discount gains a deposit. Mutation: refuse only when
+		``_action`` is set."""
+		self._set_mode(REFUSE)
+		_exempt.add(self.deposit)
+		so = self._submitted_order([(self.product, 2), (self.other, 1)], discount_amount=9)
+
+		with self.assertRaises(DiscountNotMovableError) as refused:
+			self._update_items(so, added=[(self.deposit, 2, DEPOSIT_RATE)])
+
+		self.assertEqual(refused.exception.reason, "setting")
+
+	def test_a_deposit_line_given_a_lower_rate_is_refused(self):
+		"""C1 (M6 path): Update Items lowers a deposit row's rate below its price, a line
+		discount on the deposit. Mutation: refuse the line discount only when ``_action``
+		is set."""
+		self._set_mode(SAME_TAX)
+		_exempt.add(self.deposit)
+		so = self._submitted_order([(self.product, 2), (self.deposit, 2)])
+
+		with self.assertRaises(DepositLineDiscountError):
+			self._update_items(so, changes={self.deposit: {"rate": DEPOSIT_RATE - 1}})
+
+	def test_an_update_the_mode_can_keep_off_the_deposit_still_saves_with_no_share(self):
+		"""The refusal is not over-reaching: a deposit taxed like the products moves its
+		share onto them, so Update Items saves, the deposit row carries none and the grand
+		total is what a fresh order with the same lines gives. Mutation: refuse every
+		recalculation of a submitted order."""
+		self._set_mode(SAME_TAX)
+		_exempt.add(self.deposit)
+		so = self._submitted_order([(self.product, 2), (self.deposit, 2)], discount_amount=9)
+
+		updated = self._update_items(so, changes={self.product: {"qty": 3}})
+
+		fresh = self._order(
+			[(self.product, 3), (self.deposit, 2)],
+			taxes=self._tax_rows(),
+			apply_discount_on="Grand Total",
+			discount_amount=9,
+		)
+		self.assertEqual(flt(self._row(updated, self.deposit).distributed_discount_amount), 0)
+		self.assertEqual(flt(updated.grand_total), flt(fresh.grand_total))
+
