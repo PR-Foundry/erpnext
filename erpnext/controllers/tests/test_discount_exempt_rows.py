@@ -2350,3 +2350,71 @@ class TestUpdateItemsOnASubmittedOrder(ExemptRowsTestCase):
 		self.assertEqual(flt(self._row(updated, self.deposit).distributed_discount_amount), 0)
 		self.assertEqual(flt(updated.grand_total), flt(fresh.grand_total))
 
+
+class TestCheapPartialReturns(_ReturnNotes, ExemptRowsTestCase):
+	"""framework#395 release review I1: the mirror gave a non-final credit note the whole
+	remaining discount until it was settled, and upstream's "cannot exceed the total before
+	such discount" check judged that figure in between. A partial return worth less than the
+	discount (a cheap item) was refused on every save and submit."""
+
+	def _basket(self, **discount):
+		_exempt.add(self.deposit)
+		self.cheap = self._item(f"_Test 394 Sweet {self.tag}", 5)
+		return self._invoice(
+			[(self.product, 4), (self.cheap, 1), (self.deposit, 2)], taxes=self._tax_rows(), **discount
+		)
+
+	def _assert_cheap_note(self, si, note):
+		cheap = self._row(si, self.cheap)
+		self.assertEqual(
+			flt(self._row(note, self.cheap).distributed_discount_amount),
+			-flt(cheap.distributed_discount_amount),
+		)
+		# Its own share of the discount, never the whole of it.
+		self.assertLess(abs(flt(note.discount_amount)), abs(flt(note.grand_total)))
+		self.assertEqual(self._absorbed(note), 0)
+
+	def _assert_split_reverses(self, si, notes):
+		"""The notes, each holding some of the rows, sum to exactly -D and the invoice's
+		grand total, and every row gives back exactly its own share."""
+		self.assertEqual(flt(sum(flt(note.discount_amount) for note in notes), 2), -flt(si.discount_amount))
+		self.assertEqual(flt(sum(flt(note.grand_total) for note in notes), 2), -flt(si.grand_total))
+		for row in si.items:
+			given = sum(
+				flt(line.distributed_discount_amount)
+				for note in notes
+				for line in note.items
+				if line.sales_invoice_item == row.name
+			)
+			self.assertEqual(flt(given, 2), -flt(row.distributed_discount_amount), row.item_code)
+
+	def test_a_cheap_item_returned_from_a_percentage_discounted_invoice(self):
+		"""I1: 10% off; the R5 item comes back on its own. Mutation: give a non-final note
+		the whole remaining discount before upstream's check."""
+		si = self._basket(additional_discount_percentage=10)
+		self.assertGreater(flt(si.discount_amount), 5.75)
+
+		note = self._credit(si, qty={self.cheap: -1}, keep={self.cheap})
+		note.insert(ignore_permissions=True)
+		note.submit()
+
+		self._assert_cheap_note(si, note)
+		rest = self._credit(si, keep={self.product, self.deposit})
+		rest.insert(ignore_permissions=True)
+		rest.submit()
+		self._assert_split_reverses(si, [note, rest])
+
+	def test_a_cheap_item_returned_from_an_amount_discounted_invoice(self):
+		"""I1 with an amount discount (upstream refuses this too: it copies the whole -D).
+		Mutation: as above."""
+		si = self._basket(discount_amount=20)
+
+		note = self._credit(si, qty={self.cheap: -1}, keep={self.cheap})
+		note.insert(ignore_permissions=True)
+		note.submit()
+
+		self._assert_cheap_note(si, note)
+		rest = self._credit(si, keep={self.product, self.deposit})
+		rest.insert(ignore_permissions=True)
+		rest.submit()
+		self._assert_split_reverses(si, [note, rest])

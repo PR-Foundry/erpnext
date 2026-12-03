@@ -251,8 +251,10 @@ def return_mirror(doc, items, factor_of, precision: int) -> ReturnMirror | None:
 	  (``final``) takes what is left, ``-D`` less the earlier notes, so the notes sum to
 	  exactly ``-D``. Every other note is settled by the controller on the gross its rows
 	  actually give back (``_settle_return_discount``), so nothing reaches Round Off;
-	  until then it carries what is left, which only lets ERPNext place the rows' targets
-	  (it places row shares through a nonzero discount). The cents tax rounding leaves
+	  until then it carries the gross of its rows' targets, held within what is left: that
+	  lets ERPNext place the rows' targets (it places row shares through a nonzero
+	  discount) without upstream's cap judging the whole remainder (release review I1).
+	  The cents tax rounding leaves
 	  between the notes' own totals and the original's therefore land on the final note
 	  (at most two per earlier note): the rows win, the total stays exact. No gross
 	  fraction ``D x F`` is needed, so none can drift a cent (S2).
@@ -325,7 +327,16 @@ def return_mirror(doc, items, factor_of, precision: int) -> ReturnMirror | None:
 		# final note still takes what is left, so the notes sum to exactly -D (its rows
 		# then carry none of it: the cent reaches Round Off).
 		return ReturnMirror(remaining if final else 0.0, zero, final, remaining)
-	return ReturnMirror(remaining, targets, final, remaining)
+	if final:
+		return ReturnMirror(remaining, targets, final, remaining)
+	# A note that is not final carries, until it is settled, the gross its rows' targets
+	# take off: its own share, never the whole of what is left. Upstream's check that a
+	# discount "cannot exceed the total before such discount" judges this figure, so the
+	# whole remainder refused every return worth less than it, a cheap item returned from
+	# a discounted invoice (framework#395 release review I1). The rows land on their
+	# targets whatever the figure (``_mirror_weights``).
+	share = flt(sum(targets[id(item)] * factors[item.get(field)] for item in linked), precision)
+	return ReturnMirror(min(max(share or remaining, remaining), 0.0), targets, final, remaining)
 
 
 def earlier_returns(doc, field: str, child_doctype: str) -> frappe._dict:
