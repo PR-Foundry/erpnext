@@ -537,7 +537,9 @@ def non_exempt_qty_and_total(doc) -> tuple[float, float]:
 	codes = exempt_item_codes(item.item_code for item in items)
 	if not codes:
 		return doc.total_qty, doc.total
-	kept = [item for item in items if item.item_code not in codes]
+	# A Quotation's alternative rows are not part of its total (upstream's filter_rows), so
+	# they do not count towards the minimum either (second-model review 4).
+	kept = [item for item in items if item.item_code not in codes and not item.get("is_alternative")]
 	return sum(flt(item.qty) for item in kept), sum(flt(item.amount) for item in kept)
 
 

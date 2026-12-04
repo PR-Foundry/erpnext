@@ -1117,7 +1117,13 @@ class calculate_taxes_and_totals:
 		if not original or not original.has_exempt_row:
 			return None
 		if not flt(original.discount_amount):
-			if flt(self.doc.discount_amount) and self.doc.get("is_pos"):
+			if self.doc.get("is_consolidated"):
+				# A consolidated POS credit note (POSInvoice.create_return_sales_invoice) is
+				# made against the consolidated invoice, which carries no discount: the merge
+				# folds each POS invoice's discount into its rows. The note's discount is the
+				# POS sale's, not one typed onto a credit note (second-model review 3).
+				pass
+			elif flt(self.doc.discount_amount) and self.doc.get("is_pos"):
 				self._log_return_discount_on_till()
 			elif flt(self.doc.discount_amount) and self.doc.get("_action"):
 				frappe.throw(
@@ -1327,7 +1333,7 @@ class calculate_taxes_and_totals:
 		under-credits the deposits account exactly as an order discount share does, so
 		every mode except ``SHARE`` keeps it off: a Desk or Shop save is refused; a paid
 		till sale (``is_pos``) is booked and logged once, after the submit commits. Returns
-		copy their original and are left alone.
+		copy their original and are left alone, and so is a consolidated invoice.
 		"""
 		from functools import partial
 
@@ -1344,7 +1350,10 @@ class calculate_taxes_and_totals:
 		)
 
 		doc = self.doc
-		if doc.doctype not in SELLING_DOCTYPES or doc.get("is_return"):
+		# A consolidated invoice (POS closing) only sums POS invoices that were checked and
+		# logged at their own submit; its rows keep their discount fields, so checking it
+		# again would log the same Journal Entry twice (second-model review 1).
+		if doc.doctype not in SELLING_DOCTYPES or doc.get("is_return") or doc.get("is_consolidated"):
 			return
 		discounted = [
 			item
@@ -1362,16 +1371,23 @@ class calculate_taxes_and_totals:
 			if doc.get("_action") != "submit" or doc.flags.get("deposit_line_discount_logged"):
 				return
 			doc.flags.deposit_line_discount_logged = True
-			# The rate before the discount: the price list rate, else the rate plus the
-			# per-unit discount (a till row may carry no price list rate) (framework#395 N5).
-			short = sum(
-				((flt(item.price_list_rate) or flt(item.rate) + flt(item.discount_amount)) - flt(item.rate))
-				* flt(item.qty)
-				for item in rows
+			import erpnext
+
+			# What the deposits' income lines were credited short: their net (VAT included in
+			# the price is not income), and the Journal Entry in the company's currency, as
+			# deposit_under_credit_message gives it (second-model review 2).
+			short = flt(sum(self._line_discount_net(item) for item in rows), doc.precision("net_total"))
+			company_currency = erpnext.get_company_currency(doc.company)
+			base_amount = fmt_money(
+				flt(short * flt(doc.get("conversion_rate") or 1), doc.precision("base_net_total")),
+				currency=company_currency,
 			)
+			amount = fmt_money(short, currency=doc.currency)
+			if doc.currency != company_currency:
+				amount = f"{amount} ({base_amount} in {company_currency})"
 			text = _(
-				"{0} {1} (company {2}): the deposit line {3} was discounted by {4} on a paid till sale, so the deposits account is under-credited by that amount. What to do: post a Journal Entry crediting the deposits account {4} and debiting the account the products' income was booked to. PR-Foundry/framework#395."
-			).format(doc.doctype, doc.name, doc.company, names, fmt_money(short, currency=doc.currency))
+				"{0} {1} (company {2}): the deposit line {3} was discounted on a paid till sale, so the deposits account is under-credited by {4}. What to do: post a Journal Entry crediting the deposits account {5} and debiting the account the products' income was booked to. PR-Foundry/framework#395."
+			).format(doc.doctype, doc.name, doc.company, names, amount, base_amount)
 			frappe.db.after_commit.add(
 				partial(log_deposit_under_credit, doc.doctype, doc.name, text, DEPOSIT_LINE_DISCOUNT_LOG)
 			)
@@ -1384,6 +1400,36 @@ class calculate_taxes_and_totals:
 				exc=DepositLineDiscountError,
 				title=_("Discount not applied"),
 			)
+
+	def _line_discount_net(self, item) -> float:
+		"""The net a row's own line discount took off its income line (second-model review 2).
+
+		The rate before the discount is the price list rate, else the rate plus the per-unit
+		discount (a till row may carry no price list rate) (framework#395 N5). With tax
+		included in the price, ERPNext's net is linear in the row's amount
+		(``determine_exclusive_rate``: ``(amount - intercept) / (1 + slope)``), so the net
+		before the discount is the row's unrounded net plus the gross discount over
+		``1 + slope``, rounded as ERPNext rounds a row's net.
+		"""
+		gross = (
+			(flt(item.price_list_rate) or flt(item.rate) + flt(item.discount_amount)) - flt(item.rate)
+		) * flt(item.qty)
+		unrounded = item.get("_unrounded_net_amount")
+		if unrounded is None:
+			return gross  # no tax included in the price: the net is the amount
+		taxes = self.doc.get("taxes")
+		item_tax_map = self._load_item_tax_rate(item.item_tax_rate)
+		slope = 0
+		for i, tax in enumerate(taxes):
+			# As determine_exclusive_rate: a later row's fraction reads the earlier rows'.
+			fraction, _intercept = self.get_current_tax_fraction(tax, item_tax_map, item)
+			tax.tax_fraction_for_current_item = fraction
+			tax.grand_total_fraction_for_current_item = (
+				1 if i == 0 else taxes[i - 1].grand_total_fraction_for_current_item
+			) + fraction
+			slope += fraction
+		before = flt(unrounded + gross / (1 + slope), item.precision("net_amount"))
+		return before - flt(item.net_amount)
 
 	def get_total_for_discount_amount(self):
 		doc = self.doc

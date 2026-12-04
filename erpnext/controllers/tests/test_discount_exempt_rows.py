@@ -1457,7 +1457,7 @@ class TestReturnsRoundTwo(ExemptRowsTestCase):
 		doc.calculate_taxes_and_totals()
 		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
 		self.assertIn(
-			f"discounted by {fmt_money(1.4, currency=doc.currency)}", self._pending_logs()[0].args[2]
+			f"under-credited by {fmt_money(1.4, currency=doc.currency)}", self._pending_logs()[0].args[2]
 		)
 		self._drop_pending_logs()
 
@@ -2418,3 +2418,163 @@ class TestCheapPartialReturns(_ReturnNotes, ExemptRowsTestCase):
 		rest.insert(ignore_permissions=True)
 		rest.submit()
 		self._assert_split_reverses(si, [note, rest])
+
+
+class TestTillLogsRoundSix(ExemptRowsTestCase):
+	"""framework#394/#395 second-model review: 1 (a consolidated POS invoice re-logs the
+	deposit line discount), 2 (the line-discount log in gross and document currency),
+	3 (a consolidated POS return logs a discount its original "had not"), 4 (Quotation
+	alternative rows counted towards a Transaction rule's minimum)."""
+
+	def _till_sale(self, doctype="Sales Invoice", discount=10, **values):
+		"""A paid till sale of one product and two jars, the jars' line discounted
+		``discount`` percent, computed as its submit computes it."""
+		doc = self._doc(doctype, [(self.product, 1), (self.deposit, 2)], is_pos=1, **values)
+		doc.run_method("set_missing_values")
+		self._row(doc, self.deposit).discount_percentage = discount
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+		return doc
+
+	def _line_log(self) -> str:
+		logs = [f for f in self._pending_logs() if len(f.args) > 3 and f.args[3] == DEPOSIT_LINE_DISCOUNT_LOG]
+		self.assertEqual(len(logs), 1, self._pending_titles())
+		return logs[0].args[2]
+
+	def test_a_consolidated_pos_invoice_does_not_log_the_line_discount_again(self):
+		"""1: the POS Invoice logs the jars' line discount at its submit. POS closing merges
+		it into a consolidated Sales Invoice (POSInvoiceMergeLog.merge_pos_invoice_into, the
+		real mapping), which copies the row's discount fields; its submit must not log the
+		same Journal Entry a second time. Mutation: drop the consolidated skip."""
+		_exempt.add(self.deposit)
+		cost_center = frappe.get_cached_value("Company", self.company, "cost_center")
+		project = (
+			frappe.get_doc({"doctype": "Project", "project_name": f"_Test 394 {self.tag}"})
+			.insert(ignore_permissions=True)
+			.name
+		)
+		pos = self._till_sale(
+			"POS Invoice", cost_center=cost_center, project=project, posting_time="10:00:00"
+		)
+		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
+
+		merge = frappe.new_doc("POS Invoice Merge Log")
+		merge.customer = self.customer
+		merge.merge_invoices_based_on = "Customer"
+		consolidated = merge.merge_pos_invoice_into(merge.get_new_sales_invoice(), [pos])
+		consolidated.is_consolidated = 1
+		self.assertTrue(flt(self._row(consolidated, self.deposit).discount_percentage))
+		consolidated._action = "submit"
+		consolidated.calculate_taxes_and_totals()
+
+		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
+		self.assertEqual(self._pending_logs()[0].args[:2], ("POS Invoice", pos.name))
+
+	def test_the_line_discount_log_states_the_net_under_credit_under_inclusive_tax(self):
+		"""2: VAT included in the price. The jars' income line is credited their net; the
+		under-credit is the net the discount took (what the same sale books undiscounted,
+		less what it booked), not the gross discount, part of which was VAT. Mutation:
+		state the gross discount."""
+		_exempt.add(self.deposit)
+		taxes = self._tax_rows(inclusive=True)
+		full = self._till_sale(discount=0, taxes=taxes)
+		self._drop_pending_logs()
+		sale = self._till_sale(taxes=taxes)
+
+		short = flt(
+			flt(self._row(full, self.deposit).net_amount) - flt(self._row(sale, self.deposit).net_amount), 2
+		)
+		gross = flt(DEPOSIT_RATE * 2 * 0.1, 2)
+		self.assertNotEqual(short, gross)
+		text = self._line_log()
+		self.assertIn(f"under-credited by {fmt_money(short, currency=sale.currency)}", text)
+		self.assertIn(f"crediting the deposits account {fmt_money(short, currency=sale.currency)}", text)
+		self.assertNotIn(fmt_money(gross, currency=sale.currency), text)
+
+	def test_the_line_discount_log_gives_the_journal_entry_in_company_currency(self):
+		"""2: a till sale in another currency. The Journal Entry posts in the company's
+		currency, so the log gives that amount for it. Mutation: format the amount in the
+		document's currency only."""
+		_exempt.add(self.deposit)
+		foreign = "USD" if self.currency != "USD" else "EUR"
+		sale = self._doc("Sales Invoice", [(self.product, 1), (self.deposit, 2)], is_pos=1)
+		sale.run_method("set_missing_values")
+		sale.currency = foreign
+		sale.conversion_rate = 18
+		self._row(sale, self.deposit).discount_percentage = 10
+		sale._action = "submit"
+		sale.calculate_taxes_and_totals()
+
+		base = fmt_money(flt(DEPOSIT_RATE * 2 * 0.1 * 18, 2), currency=self.currency)
+		self.assertIn(f"crediting the deposits account {base}", self._line_log())
+
+	def test_a_consolidated_pos_return_does_not_log_a_discount_its_original_had(self):
+		"""3: POSInvoice.create_return_sales_invoice makes a consolidated credit note against
+		the consolidated invoice, which carries no discount (the merge folds each POS
+		invoice's discount into its rows), and copies the POS return's discount. That
+		discount was the POS sale's, not one typed onto a credit note, so nothing is logged;
+		the deposit row still takes no share of it. Mutation: drop the consolidated skip."""
+		_exempt.add(self.deposit)
+		original = self._doc("Sales Invoice", [(self.product, 2), (self.deposit, 2)])
+		original.insert(ignore_permissions=True)
+		original.submit()
+		credit = self._doc(
+			"Sales Invoice",
+			[(self.product, -1), (self.deposit, -1)],
+			is_pos=1,
+			is_return=1,
+			is_consolidated=1,
+			return_against=original.name,
+			apply_discount_on="Grand Total",
+			discount_amount=-4.5,
+		)
+		credit.run_method("set_missing_values")
+		for row in credit.items:
+			row.sales_invoice_item = self._row(original, row.item_code).name
+			# a consolidated note's rows come mapped with their amounts (calculate_item_values
+			# leaves a consolidated document's rows as they are)
+			row.amount = row.net_amount = row.base_amount = row.base_net_amount = flt(row.rate * row.qty)
+			row.net_rate = row.base_net_rate = row.rate
+		credit._action = "submit"
+		credit.calculate_taxes_and_totals()
+
+		self.assertEqual(self._pending_titles(), [])
+		self.assertEqual(flt(self._row(credit, self.deposit).distributed_discount_amount), 0)
+
+	def test_quotation_alternative_rows_do_not_count_towards_a_rule_minimum(self):
+		"""4: an alternative row is not part of the quotation's total (upstream leaves it out
+		of total and total_qty), so it must not lift the quotation over a Transaction rule's
+		minimum once a deposit row is present. Mutation: count alternative rows."""
+		_exempt.add(self.deposit)
+		frappe.get_doc(
+			{
+				"doctype": "Pricing Rule",
+				"title": f"_Test 394 alt {self.tag}",
+				"apply_on": "Transaction",
+				"selling": 1,
+				"company": self.company,
+				"price_or_product_discount": "Price",
+				"rate_or_discount": "Discount Percentage",
+				"discount_percentage": 10,
+				"min_amt": 100,
+			}
+		).insert(ignore_permissions=True)
+		quotation = frappe.get_doc(
+			{
+				"doctype": "Quotation",
+				"quotation_to": "Customer",
+				"party_name": self.customer,
+				"company": self.company,
+				"currency": self.currency,
+				"selling_price_list": self.price_list,
+				"transaction_date": nowdate(),
+				"items": [
+					{"item_code": self.product, "qty": 2},
+					{"item_code": self.other, "qty": 2, "is_alternative": 1},
+					{"item_code": self.deposit, "qty": 2},
+				],
+			}
+		).insert(ignore_permissions=True)
+
+		self.assertEqual(flt(quotation.total), 2 * PRODUCT_RATE + 2 * DEPOSIT_RATE)
+		self.assertEqual(flt(quotation.additional_discount_percentage), 0)
