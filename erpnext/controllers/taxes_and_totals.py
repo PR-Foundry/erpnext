@@ -1117,7 +1117,7 @@ class calculate_taxes_and_totals:
 		if not original or not original.has_exempt_row:
 			return None
 		if not flt(original.discount_amount):
-			if self.doc.get("is_consolidated"):
+			if self.doc.get("is_consolidated") and self.doc.get("is_pos"):
 				# A consolidated POS credit note (POSInvoice.create_return_sales_invoice) is
 				# made against the consolidated invoice, which carries no discount: the merge
 				# folds each POS invoice's discount into its rows. The note's discount is the
@@ -1346,6 +1346,7 @@ class calculate_taxes_and_totals:
 			DepositLineDiscountError,
 			discount_mode,
 			exempt_item_codes,
+			line_discount_credited_in_full,
 			log_deposit_under_credit,
 		)
 
@@ -1353,7 +1354,10 @@ class calculate_taxes_and_totals:
 		# A consolidated invoice (POS closing) only sums POS invoices that were checked and
 		# logged at their own submit; its rows keep their discount fields, so checking it
 		# again would log the same Journal Entry twice (second-model review 1).
-		if doc.doctype not in SELLING_DOCTYPES or doc.get("is_return") or doc.get("is_consolidated"):
+		# Only a point-of-sale one: ``is_consolidated`` alone is a field any client can set
+		# (re-review R2).
+		consolidated = doc.get("is_consolidated") and doc.get("is_pos")
+		if doc.doctype not in SELLING_DOCTYPES or doc.get("is_return") or consolidated:
 			return
 		discounted = [
 			item
@@ -1370,6 +1374,11 @@ class calculate_taxes_and_totals:
 		if doc.get("is_pos"):
 			if doc.get("_action") != "submit" or doc.flags.get("deposit_line_discount_logged"):
 				return
+			# Discount accounting credits a row's line discount back: not short (R1).
+			rows = [item for item in rows if not line_discount_credited_in_full(doc, item)]
+			if not rows:
+				return
+			names = ", ".join(sorted({item.item_code for item in rows}))
 			doc.flags.deposit_line_discount_logged = True
 			import erpnext
 

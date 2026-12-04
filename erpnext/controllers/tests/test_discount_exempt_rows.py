@@ -2578,3 +2578,89 @@ class TestTillLogsRoundSix(ExemptRowsTestCase):
 
 		self.assertEqual(flt(quotation.total), 2 * PRODUCT_RATE + 2 * DEPOSIT_RATE)
 		self.assertEqual(flt(quotation.additional_discount_percentage), 0)
+
+
+class TestTillLogsRoundSeven(ExemptRowsTestCase):
+	"""framework#395 re-review of round 6: R1 (item-level discount accounting credits a
+	deposit row's line discount back) and R2 (only a consolidated POS document skips the
+	deposit checks; ``is_consolidated`` alone is a field an API client can set)."""
+
+	def test_with_item_discount_accounting_a_deposit_line_discount_is_not_logged(self):
+		"""R1: discount accounting on and a discount account on the deposit row: the GL
+		(gl_composer._append_item_discount_gl_entries) credits the row's income account its
+		line discount back, so nothing is short and no Journal Entry is advised. Mutation:
+		drop the per-row discount accounting check."""
+		_exempt.add(self.deposit)
+		doc = self._doc("Sales Invoice", [(self.product, 1), (self.deposit, 2)], is_pos=1)
+		doc._enable_discount_accounting = 1  # Selling Settings' flag, as the invoice caches it
+		doc.run_method("set_missing_values")
+		deposit = self._row(doc, self.deposit)
+		deposit.discount_percentage = 10
+		deposit.discount_account = self.tax_account
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+
+		self.assertTrue(flt(deposit.discount_amount), "the deposit row carries its line discount")
+		self.assertEqual(self._pending_logs(), [])
+
+	def test_without_a_discount_account_the_line_discount_is_still_logged(self):
+		"""R1's limit: discount accounting on but no discount account on the row: ERPNext
+		books no credit back, so the log stays. Mutation: skip on the setting alone."""
+		_exempt.add(self.deposit)
+		doc = self._doc("Sales Invoice", [(self.product, 1), (self.deposit, 2)], is_pos=1)
+		doc._enable_discount_accounting = 1
+		doc.run_method("set_missing_values")
+		deposit = self._row(doc, self.deposit)
+		deposit.discount_percentage = 10
+		deposit.discount_account = None
+		doc._action = "submit"
+		doc.calculate_taxes_and_totals()
+
+		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
+
+	def test_is_consolidated_on_a_desk_invoice_does_not_skip_the_line_discount_refusal(self):
+		"""R2: a Desk (not point-of-sale) invoice with ``is_consolidated`` set is still
+		refused a deposit line discount. Mutation: skip on ``is_consolidated`` alone."""
+		_exempt.add(self.deposit)
+		doc = self._doc("Sales Invoice", [(self.product, 1), (self.deposit, 2)], is_consolidated=1)
+		doc.run_method("set_missing_values")
+		deposit = self._row(doc, self.deposit)
+		deposit.discount_percentage = 10
+		deposit.discount_amount = flt(DEPOSIT_RATE * 0.1, 2)
+		deposit.rate = DEPOSIT_RATE - deposit.discount_amount
+		for row in doc.items:
+			# a consolidated document's rows come with their amounts (calculate_item_values
+			# leaves them as they are)
+			row.amount = row.net_amount = row.base_amount = row.base_net_amount = flt(row.rate * row.qty)
+			row.net_rate = row.base_net_rate = row.rate
+		doc._action = "save"
+
+		with self.assertRaises(DepositLineDiscountError):
+			doc.calculate_taxes_and_totals()
+
+	def test_is_consolidated_on_a_desk_credit_note_does_not_skip_the_typed_discount_refusal(self):
+		"""R2: a Desk credit note with ``is_consolidated`` set, for an undiscounted deposit
+		invoice, is still refused a typed discount (N6). Mutation: skip on
+		``is_consolidated`` alone."""
+		_exempt.add(self.deposit)
+		original = self._doc("Sales Invoice", [(self.product, 2), (self.deposit, 2)])
+		original.insert(ignore_permissions=True)
+		original.submit()
+		credit = self._doc(
+			"Sales Invoice",
+			[(self.product, -1), (self.deposit, -1)],
+			is_return=1,
+			is_consolidated=1,
+			return_against=original.name,
+			apply_discount_on="Grand Total",
+			discount_amount=-4.5,
+		)
+		credit.run_method("set_missing_values")
+		for row in credit.items:
+			row.sales_invoice_item = self._row(original, row.item_code).name
+			row.amount = row.net_amount = row.base_amount = row.base_net_amount = flt(row.rate * row.qty)
+			row.net_rate = row.base_net_rate = row.rate
+		credit._action = "save"
+
+		with self.assertRaises(ReturnDiscountError):
+			credit.calculate_taxes_and_totals()

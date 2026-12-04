@@ -393,10 +393,31 @@ def deposits_credited_in_full(doc) -> bool:
 	is credited ``net + distributed`` and the whole discount is debited to the discount
 	account, so a deposit row that carried a share is not short (framework#395 C1).
 	"""
+	return bool(
+		_discount_accounting(doc) and doc.get("discount_amount") and doc.get("additional_discount_account")
+	)
+
+
+def line_discount_credited_in_full(doc, item) -> bool:
+	"""Whether the GL credits ``item``'s own line discount back to its income account.
+
+	The same condition ``SalesInvoiceGLComposer`` books an item discount on
+	(``_append_item_discount_gl_entries``): with discount accounting on, a row with a line
+	discount and a discount account has its income account credited the discount and the
+	discount account debited, so a deposit row's line discount leaves the deposits account
+	whole (framework#395 re-review R1).
+	"""
+	return bool(
+		_discount_accounting(doc) and flt(item.get("discount_amount")) and item.get("discount_account")
+	)
+
+
+def _discount_accounting(doc) -> bool:
+	"""Selling Settings' discount accounting, as the invoice caches it."""
 	enabled = getattr(doc, "enable_discount_accounting", None)
 	if enabled is None:
 		enabled = frappe.get_single_value("Selling Settings", "enable_discount_accounting")
-	return bool(enabled and doc.get("discount_amount") and doc.get("additional_discount_account"))
+	return bool(enabled)
 
 
 def deposit_under_credit_message(doc, exempt_rows, items, reason: str) -> str:
