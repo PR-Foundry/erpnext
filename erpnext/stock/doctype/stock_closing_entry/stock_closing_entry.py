@@ -338,7 +338,13 @@ class StockClosingEntry(Document):
 		self.validate_no_pending_reposts()
 
 		self.db_set("status", "In Progress")
-		enqueue(prepare_closing_stock_balance, name=self.name, queue="long", timeout=1500)
+		enqueue(
+			prepare_closing_stock_balance,
+			name=self.name,
+			queue="long",
+			timeout=1500,
+			enqueue_after_commit=True,
+		)
 		frappe.msgprint(
 			_(
 				"Stock Closing Entry {0} has been queued for processing, the system will take some time to complete it."
@@ -360,11 +366,15 @@ class StockClosingEntry(Document):
 
 		stk_cl_obj = StockClosing(self.company, self.from_date, self.to_date)
 
+		qty_precision = frappe.get_precision("Stock Closing Balance", "actual_qty")
+
 		entries = stk_cl_obj.get_stock_closing_entries()
 		for key in entries:
 			row = entries[key]
 
-			if row.actual_qty == 0.0 and row.stock_value_difference == 0.0:
+			# Float sums leave residues like 1e-13 on a batch that closes at zero qty.
+			row.actual_qty = flt(row.actual_qty, qty_precision)
+			if not row.actual_qty and not row.stock_value_difference:
 				continue
 
 			if row.fifo_queue is not None:

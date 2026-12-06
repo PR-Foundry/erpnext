@@ -106,7 +106,8 @@ class MaterialRequest(BuyingController):
 				"target_parent_dt": "Sales Order",
 				"join_field": "packed_item",
 				"target_ref_field": "qty",
-				"source_field": "qty",
+				# packed item qty is in the component's stock uom
+				"source_field": "stock_qty",
 			},
 		]
 
@@ -169,14 +170,22 @@ class MaterialRequest(BuyingController):
 						).format(actual_so_qty - already_indented, item, so_no)
 					)
 
+	def set_item_amounts(self):
+		precision = self.precision("amount", "items")
+		for item in self.items:
+			item.amount = flt(flt(item.qty) * flt(item.rate), precision)
+
 	def validate(self):
+		self.clear_source_warehouse()
+		self.validate_material_request_type()
 		super().validate()
 
 		self.validate_schedule_date()
+		self.set_item_amounts()
 		self.check_for_on_hold_or_closed_status("Sales Order", "sales_order")
 		self.validate_with_previous_doc()
 		self.validate_uom_is_integer("uom", "qty")
-		self.validate_material_request_type()
+		self.validate_uom_is_integer("stock_uom", "stock_qty")
 
 		if not self.status:
 			self.status = "Draft"
@@ -226,13 +235,18 @@ class MaterialRequest(BuyingController):
 			self.buying_price_list = default_price_list
 
 	def on_update(self):
-		if not self.is_new() and self.buying_price_list and self.has_value_changed("buying_price_list"):
+		if (
+			self.get_doc_before_save()
+			and self.buying_price_list
+			and self.has_value_changed("buying_price_list")
+		):
 			self.update_item_rates()
 
 	def update_item_rates(self):
 		price_not_uom_dependent = frappe.get_value(
 			"Price List", self.buying_price_list, "price_not_uom_dependent"
 		)
+		precision = self.precision("amount", "items")
 		for item in self.items:
 			rate = get_price_list_rate_for(
 				frappe._dict(
@@ -249,7 +263,13 @@ class MaterialRequest(BuyingController):
 				item.item_code,
 			)
 			if rate is not None:
-				item.db_set({"rate": rate, "amount": flt(rate * item.qty, item.precision("amount"))})
+				item.db_set(
+					{
+						"price_list_rate": rate,
+						"rate": rate,
+						"amount": flt(rate * item.qty, precision),
+					}
+				)
 
 		frappe.msgprint(
 			_("Item rates have been updated based on the selected Buying Price List {0}").format(
@@ -290,6 +310,14 @@ class MaterialRequest(BuyingController):
 
 	def before_update_after_submit(self):
 		self.validate_schedule_date()
+
+	def clear_source_warehouse(self):
+		"""Source Warehouse is only used by Material Transfer, so it stays hidden and stale otherwise."""
+		if self.material_request_type == "Material Transfer":
+			return
+
+		for item in self.items:
+			item.from_warehouse = None
 
 	def validate_material_request_type(self):
 		"""Validate fields in accordance with selected type"""
@@ -354,10 +382,17 @@ class MaterialRequest(BuyingController):
 
 	def before_submit(self):
 		self.set_status(update=True)
+		self.validate_pending_qty_in_job_card()
 		self.validate_pending_qty_in_work_order()
 
+	def validate_pending_qty_in_job_card(self):
+		if self.job_card:
+			job_card = frappe.get_doc("Job Card", self.job_card, for_update=True)
+			job_card.validate_incoming_material_demand(self)
+
 	def validate_pending_qty_in_work_order(self):
-		if not self.work_order or self.material_request_type != "Material Transfer":
+		"""Job card requests are tracked on the job card, not the work order."""
+		if not self.work_order or self.job_card or self.material_request_type != "Material Transfer":
 			return
 
 		from erpnext.manufacturing.doctype.work_order.services.required_items import RequiredItemsService
@@ -498,6 +533,10 @@ class MaterialRequest(BuyingController):
 
 				frappe.db.set_value(d.doctype, d.name, "ordered_qty", d.ordered_qty)
 
+		self.update_per_ordered(update_modified)
+		self.update_requested_qty_in_work_order()
+
+	def update_per_ordered(self, update_modified=True):
 		self._update_percent_field(
 			{
 				"target_dt": "Material Request Item",
@@ -509,8 +548,6 @@ class MaterialRequest(BuyingController):
 			},
 			update_modified,
 		)
-
-		self.update_requested_qty_in_work_order()
 
 	def update_requested_qty_in_job_card(self):
 		if self.job_card:
@@ -582,12 +619,15 @@ class MaterialRequest(BuyingController):
 			return
 
 		update_plan_item_requested_qty({d.material_request_plan_item for d in items_from_pp})
+		update_production_plan_status({d.production_plan for d in items_from_pp})
 
-		for production_plan in {d.production_plan for d in items_from_pp}:
-			doc = frappe.get_doc("Production Plan", production_plan)
-			doc.flags.ignore_permissions = True
-			doc.set_status()
-			doc.db_set("status", doc.status)
+
+def update_production_plan_status(production_plans):
+	for production_plan in production_plans:
+		doc = frappe.get_doc("Production Plan", production_plan)
+		doc.flags.ignore_permissions = True
+		doc.set_status()
+		doc.db_set("status", doc.status)
 
 
 def update_plan_item_requested_qty(plan_item_names):

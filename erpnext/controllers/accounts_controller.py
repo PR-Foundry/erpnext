@@ -8,7 +8,6 @@ from contextlib import contextmanager
 
 import frappe
 from frappe import _, bold, qb, throw
-from frappe.automation.doctype.auto_repeat.auto_repeat import month_map
 from frappe.contacts.doctype.address.address import get_address_display
 from frappe.query_builder import DocType
 from frappe.query_builder.functions import Sum
@@ -35,6 +34,7 @@ from erpnext.accounts.doctype.pricing_rule.utils import (
 	apply_pricing_rule_on_transaction,
 	get_applied_pricing_rules,
 )
+from erpnext.accounts.doctype.shipping_rule.shipping_rule import validate_untaxed_shipping_charge
 from erpnext.accounts.general_ledger import get_round_off_account_and_cost_center
 from erpnext.accounts.party import (
 	PURCHASE_TRANSACTION_TYPES,
@@ -323,6 +323,8 @@ class AccountsController(TransactionBase):
 
 		if self.meta.get_field("currency"):
 			self.calculate_taxes_and_totals()
+			if self.get("shipping_rule") and self.get("_action") in ("save", "submit"):
+				validate_untaxed_shipping_charge(self)
 
 			if not self.meta.get_field("is_return") or not self.is_return:
 				if not self.is_negative_grand_total_allowed():
@@ -352,7 +354,9 @@ class AccountsController(TransactionBase):
 
 			pos_check_field = "is_pos" if self.doctype == "Sales Invoice" else "is_paid"
 			if cint(self.allocate_advances_automatically) and not cint(self.get(pos_check_field)):
-				self.set_advances()
+				from erpnext.accounts.services.advances import set_advances
+
+				set_advances(self)
 
 			self.set_advance_gain_or_loss()
 
@@ -635,6 +639,8 @@ class AccountsController(TransactionBase):
 
 	def shift_service_dates(self, reference_doc, auto_repeat_doc):
 		"""Move item service dates into the new invoice period (used by Auto Repeat)."""
+		from frappe.automation.doctype.auto_repeat.auto_repeat import month_map
+
 		if not (self.from_date and self.to_date and reference_doc.from_date and reference_doc.to_date):
 			return
 
@@ -680,7 +686,8 @@ class AccountsController(TransactionBase):
 				item.service_end_date = add_days(to_date, 1)
 
 	def before_print(self, settings=None):
-		self.set_missing_terms()
+		if self.docstatus.is_draft():
+			self.set_missing_terms_for_display()
 
 		if self.doctype in [
 			"Purchase Order",
@@ -705,15 +712,42 @@ class AccountsController(TransactionBase):
 		set_print_templates_for_item_table(self, settings)
 		set_print_templates_for_taxes(self, settings)
 
-	def set_missing_terms(self):
+	def set_missing_terms(self, raise_exception=True):
 		if not self.get("tc_name") or self.get("terms"):
 			return
+
+		from jinja2 import TemplateError
 
 		from erpnext.setup.doctype.terms_and_conditions.terms_and_conditions import (
 			get_terms_and_conditions,
 		)
 
-		self.terms = get_terms_and_conditions(self.tc_name, self.as_dict())
+		try:
+			self.terms = get_terms_and_conditions(self.tc_name, self.as_dict())
+		except (TemplateError, TypeError) as e:
+			# TypeError: a helper called with arguments the terms sandbox does not take
+			message = _("Terms and Conditions {0} could not be rendered: {1}").format(
+				frappe.bold(self.tc_name), e
+			)
+			if raise_exception:
+				frappe.throw(message)
+			# loading or printing a draft must not fail on a template it cannot render
+			frappe.msgprint(message, indicator="orange", alert=True)
+
+	def set_missing_terms_for_display(self):
+		"""Render missing terms to show or print, leaving them empty if they cannot be rendered."""
+		message_count = len(frappe.message_log)
+		try:
+			self.set_missing_terms(raise_exception=False)
+		except frappe.PermissionError:
+			# a check on the template's last editor fails without logging a message
+			del frappe.message_log[message_count:]
+			frappe.msgprint(
+				_("Terms and Conditions {0} could not be rendered due to missing permissions.").format(
+					bold(self.tc_name)
+				),
+				alert=True,
+			)
 
 	def calculate_paid_amount(self):
 		if hasattr(self, "is_pos") or hasattr(self, "is_paid"):
@@ -732,7 +766,7 @@ class AccountsController(TransactionBase):
 					self.paid_amount = flt(flt(self.grand_total), self.precision("paid_amount"))
 
 				elif not flt(self.paid_amount) and flt(self.outstanding_amount) > 0:
-					self.paid_amount = flt(flt(self.outstanding_amount), self.precision("paid_amount"))
+					self.set_default_paid_amount()
 
 				self.base_paid_amount = flt(
 					self.paid_amount * self.conversion_rate, self.precision("base_paid_amount")
@@ -740,6 +774,25 @@ class AccountsController(TransactionBase):
 			else:
 				self.paid_amount = 0
 				self.base_paid_amount = 0
+
+	def set_default_paid_amount(self):
+		"""Pay the whole outstanding. It is in party account currency, paid amount in invoice currency."""
+		in_invoice_currency = self.party_account_currency == self.currency
+		paid_amount = (
+			self.outstanding_amount
+			if in_invoice_currency
+			else (self.outstanding_amount / flt(self.conversion_rate))
+		)
+		self.paid_amount = flt(paid_amount, self.precision("paid_amount"))
+
+		paid_in_party_currency = (
+			self.paid_amount
+			if in_invoice_currency
+			else flt(self.paid_amount * self.conversion_rate, self.precision("base_paid_amount"))
+		)
+		self.outstanding_amount = flt(
+			self.outstanding_amount - paid_in_party_currency, self.precision("outstanding_amount")
+		)
 
 	def set_missing_values(self, for_validate=False):
 		if frappe.in_test:
@@ -834,8 +887,12 @@ class AccountsController(TransactionBase):
 				if self.price_list_currency == self.company_currency:
 					self.plc_conversion_rate = 1.0
 
-				elif not self.plc_conversion_rate or (
-					previous_price_list_currency and previous_price_list_currency != self.price_list_currency
+				elif self.price_list_currency != self.currency and (
+					not self.plc_conversion_rate
+					or (
+						previous_price_list_currency
+						and previous_price_list_currency != self.price_list_currency
+					)
 				):
 					self.plc_conversion_rate = get_exchange_rate(
 						self.price_list_currency, self.company_currency, transaction_date, args
@@ -851,6 +908,9 @@ class AccountsController(TransactionBase):
 				self.conversion_rate = get_exchange_rate(
 					self.currency, self.company_currency, transaction_date, args
 				)
+
+			if self.price_list_currency == self.currency:
+				self.plc_conversion_rate = self.conversion_rate
 
 	def on_recurring(self, reference_doc, auto_repeat_doc):
 		self.refresh_exchange_rates()
@@ -902,6 +962,7 @@ class AccountsController(TransactionBase):
 				parent_dict.update({"customer": parent_dict.get("party_name")})
 
 			self.pricing_rules = []
+			removed_pricing_rules = set()
 
 			for item in self.get("items"):
 				if item.get("item_code"):
@@ -927,6 +988,11 @@ class AccountsController(TransactionBase):
 						ctx.is_subcontracted = self.is_subcontracted
 
 					ret = _get_item_details(ctx, self, for_validate=for_validate, overwrite_warehouse=False)
+					if ret.get("pricing_rule_removed"):
+						removed_pricing_rules.update(
+							set(get_applied_pricing_rules(ctx.get("pricing_rules")))
+							- set(get_applied_pricing_rules(ret.get("pricing_rules")))
+						)
 					for fieldname, value in ret.items():
 						if item.meta.get_field(fieldname) and value is not None:
 							if (
@@ -967,6 +1033,7 @@ class AccountsController(TransactionBase):
 								and value is not None
 								and fieldname
 								in [
+									"price_list_rate",
 									"discount_percentage",
 									"discount_amount",
 									"rate",
@@ -1017,6 +1084,19 @@ class AccountsController(TransactionBase):
 						or item.get("conversion_factor")
 						or 1
 					)
+
+			if removed_pricing_rules:
+				# Keep free items when the same rule still applies to another row.
+				removed_pricing_rules.difference_update(row.pricing_rule for row in self.pricing_rules)
+				for item in self.items[:]:
+					if (
+						item.get("is_free_item")
+						and item.get("pricing_rules") in removed_pricing_rules
+						and not frappe.get_cached_value(
+							"Pricing Rule", item.pricing_rules, "dont_enforce_free_item_qty"
+						)
+					):
+						self.remove(item)
 
 			if self.doctype == "Purchase Invoice":
 				self.set_expense_account(for_validate)
@@ -1153,6 +1233,8 @@ class AccountsController(TransactionBase):
 		if self.shipping_rule:
 			shipping_rule = frappe.get_doc("Shipping Rule", self.shipping_rule)
 			shipping_rule.apply(self)
+
+		if self.shipping_rule or self.get("taxes", {"set_by_shipping_rule": 1}):
 			self.calculate_taxes_and_totals()
 
 	def get_shipping_address(self):
@@ -1172,6 +1254,18 @@ class AccountsController(TransactionBase):
 	@frappe.whitelist()
 	def set_advances(self):
 		from erpnext.accounts.services.advances import set_advances
+
+		# Advance rows show voucher amounts and remarks. Saving the invoice fills them without this check.
+		if not self.flags.ignore_permissions and not (
+			frappe.has_permission("Payment Entry", "read") and frappe.has_permission("Journal Entry", "read")
+		):
+			frappe.throw(
+				_("You need read permission on {0} and {1} to get advances.").format(
+					_("Payment Entry"), _("Journal Entry")
+				),
+				frappe.PermissionError,
+				title=_("Not Permitted"),
+			)
 
 		set_advances(self)
 
@@ -1385,9 +1479,9 @@ class AccountsController(TransactionBase):
 			frappe.db.set_value("Sales Order Item", {"name": ["in", items]}, "ordered_qty", qty)
 
 	def get_company_default(self, fieldname, ignore_validation=False):
-		from erpnext.accounts.utils import get_company_default
+		from erpnext.accounts.utils import _get_company_default
 
-		return get_company_default(self.company, fieldname, ignore_validation=ignore_validation)
+		return _get_company_default(self.company, fieldname, ignore_validation=ignore_validation)
 
 	def get_stock_items(self):
 		stock_items = []
@@ -2003,7 +2097,6 @@ def get_missing_company_details(doctype: str, docname: str):
 	)
 
 	required_fields = [
-		company_details.get("company_logo"),
 		company_details.get("phone_no"),
 		company_details.get("email"),
 	]
@@ -2039,7 +2132,7 @@ def get_missing_company_details(doctype: str, docname: str):
 	required_fields.append(company_address)
 	required_fields.append(address_line)
 
-	if all(required_fields):
+	if all(required_fields) and not needs_optional_company_details(company, company_details):
 		return False
 	return {
 		"company_logo": company_details.get("company_logo"),
@@ -2051,6 +2144,19 @@ def get_missing_company_details(doctype: str, docname: str):
 		"company_address": company_address,
 		"name": docname,
 	}
+
+
+def needs_optional_company_details(company, company_details):
+	from frappe.model.utils.user_settings import get_user_settings
+
+	if company_details.get("company_logo") and company_details.get("website"):
+		return False
+
+	if not frappe.has_permission("Company", "write", doc=company, throw=False):
+		return False
+
+	skipped = frappe.parse_json(get_user_settings("Company")).get("skipped_print_details") or []
+	return company not in skipped
 
 
 @frappe.whitelist(methods=["POST"])

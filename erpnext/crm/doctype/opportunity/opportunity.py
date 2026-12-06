@@ -14,6 +14,7 @@ from frappe.utils import comma_or, flt, get_fullname, today
 from pypika.terms import Criterion
 
 from erpnext.accounts.party import validate_party_frozen_disabled
+from erpnext.crm.doctype.lead.mapper import validate_lead_is_enabled
 from erpnext.crm.utils import (
 	CRMNote,
 	copy_comments,
@@ -132,12 +133,15 @@ class Opportunity(TransactionBase, CRMNote):
 
 	def validate(self):
 		self.set_opportunity_type()
+		self.validate_lead()
 		self.make_new_lead_if_required()
 		self.validate_opportunity_from()
 		self.validate_item_details()
 		self.validate_uom_is_integer("uom", "qty")
 		self.validate_cust_name()
 		self.validate_party()
+		self.validate_party_specific_items()
+		self.set_party_address_and_contact(self.opportunity_from, "party_name")
 		self.validate_party_contact_and_address()
 		self.refresh_party_fields()
 		self.map_fields()
@@ -166,6 +170,11 @@ class Opportunity(TransactionBase, CRMNote):
 	def on_trash(self):
 		frappe.db.delete("Prospect Opportunity", {"opportunity": self.name})
 
+	def validate_party_specific_items(self):
+		from erpnext.accounts.services.party_validation import PartyValidator
+
+		PartyValidator(self).validate_party_specific_items()
+
 	def validate_opportunity_from(self):
 		if self.opportunity_from not in PARTY_DOCTYPES:
 			frappe.throw(
@@ -182,26 +191,27 @@ class Opportunity(TransactionBase, CRMNote):
 				)
 
 	def validate_status(self):
-		"""Quotation and Converted come from the linked quotations and can't be set or left by hand."""
+		"""Refuse a status set by hand only where it contradicts the linked quotations."""
 		if self.is_new() or not self.has_value_changed("status"):
 			return
 
-		quotation_status = self.get_quotation_status()
-		if self.status != quotation_status and (
-			quotation_status or self.status in ("Quotation", "Converted")
-		):
-			if self.status == "Lost":
-				frappe.throw(_("Cannot declare as Lost because an active Quotation exists."))
-			frappe.throw(
-				_("Status {0} is set from the Opportunity's Quotations").format(
-					frappe.bold(_(quotation_status or self.status))
-				)
-			)
-
+		self.validate_status_against_quotations(self.get_quotation_status())
 		previous = self.get_doc_before_save()
 		if previous and previous.status == "Lost":
 			self.lost_reasons = []
 			self.order_lost_reason = None
+
+	def validate_status_against_quotations(self, quotation_status: str | None) -> None:
+		if self.status == "Lost" and quotation_status:
+			frappe.throw(_("Cannot declare as Lost because an active Quotation exists."))
+
+		if self.status in ("Quotation", "Converted") and self.status != quotation_status:
+			frappe.throw(
+				_("Status {0} is set from the Opportunity's Quotations").format(frappe.bold(_(self.status)))
+			)
+
+		if quotation_status == "Converted" and self.status != "Converted":
+			frappe.throw(_("Status cannot be changed because an ordered Quotation exists."))
 
 	def get_quotation_status(self) -> str | None:
 		if self.has_ordered_quotation():
@@ -243,7 +253,9 @@ class Opportunity(TransactionBase, CRMNote):
 			return
 
 		if not self.conversion_rate or self.conversion_rate == 1.0 or self.is_currency_changed_alone():
-			self.conversion_rate = get_exchange_rate(self.currency, company_currency, self.transaction_date)
+			self.conversion_rate = get_exchange_rate(
+				self.currency, company_currency, self.transaction_date, "for_selling"
+			)
 
 	def is_currency_changed_alone(self) -> bool:
 		return (
@@ -426,6 +438,11 @@ class Opportunity(TransactionBase, CRMNote):
 		if self.opportunity_from == "Customer":
 			validate_party_frozen_disabled(self.company, "Customer", self.party_name)
 
+	def validate_lead(self) -> None:
+		"""Runs before make_new_lead_if_required, so an inbound email from a disabled lead still gets its Opportunity."""
+		if self.opportunity_from == "Lead" and self.party_name and self.has_party_changed():
+			validate_lead_is_enabled(self.party_name, "Opportunity")
+
 	def validate_party_contact_and_address(self):
 		"""Contact and address must be linked to the party, as the form's filters require."""
 		if not self.party_name:
@@ -501,16 +518,16 @@ class Opportunity(TransactionBase, CRMNote):
 			return
 
 		# set missing values
-		item_fields = ("item_name", "description", "item_group", "brand")
+		item_fields = ("item_name", "description", "item_group", "brand", "stock_uom as uom")
 
 		for d in self.items:
 			if not d.item_code:
 				continue
 
 			item = frappe.db.get_value("Item", d.item_code, item_fields, as_dict=True)
-			for key in item_fields:
+			for key, value in item.items():
 				if not d.get(key):
-					d.set(key, item.get(key))
+					d.set(key, value)
 
 	def get_notification_email(self):
 		"""Hook to return the target email address for notifications."""

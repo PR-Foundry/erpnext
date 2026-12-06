@@ -6,6 +6,7 @@ from typing import Any
 import frappe
 from frappe import _, bold, scrub
 from frappe.custom.doctype.property_setter.property_setter import delete_property_setter
+from frappe.model.base_document import BaseDocument
 from frappe.model.document import Document
 from frappe.utils.caching import request_cache
 
@@ -60,6 +61,27 @@ class InventoryDimension(Document):
 
 	def validate(self):
 		self.validate_reference_document()
+		self.validate_fetch_from_parent()
+
+	def validate_fetch_from_parent(self):
+		if not self.fetch_from_parent:
+			return
+
+		if self.apply_to_all_doctypes:
+			allowed = {self.reference_document}
+		elif self.document_type and self.istable:
+			allowed = {
+				field.value for field in get_parent_fields(self.document_type, self.reference_document)
+			}
+		else:
+			allowed = set()
+
+		if self.fetch_from_parent not in allowed:
+			frappe.throw(
+				_("Fetch Value From {0} is not a {1} field of the parent document").format(
+					bold(self.fetch_from_parent), bold(self.reference_document)
+				)
+			)
 
 	def before_save(self):
 		self.do_not_update_document()
@@ -87,10 +109,12 @@ class InventoryDimension(Document):
 			if field.fieldname not in allow_to_edit_fields and old_doc.get(field.fieldname) != self.get(
 				field.fieldname
 			):
-				msg = f"""The user can not change value of the field {bold(field.label)} because
-					stock transactions exists against the dimension {bold(self.name)}."""
-
-				frappe.throw(_(msg), DoNotChangeError)
+				frappe.throw(
+					_(
+						"The user can not change value of the field {0} because stock transactions exists against the dimension {1}."
+					).format(bold(_(field.label)), bold(self.name)),
+					DoNotChangeError,
+				)
 
 	def on_trash(self):
 		if self.has_stock_ledger():
@@ -123,8 +147,7 @@ class InventoryDimension(Document):
 			):
 				delete_dimension_custom_field(field.name)
 
-		msg = f"Deleted custom fields related to the dimension {self.name}"
-		frappe.msgprint(_(msg))
+		frappe.msgprint(_("Deleted custom fields related to the dimension {0}").format(self.name))
 
 	def get_dimension_doctypes(self):
 		if not self.apply_to_all_doctypes:
@@ -143,12 +166,18 @@ class InventoryDimension(Document):
 
 	def validate_reference_document(self):
 		if frappe.get_cached_value("DocType", self.reference_document, "istable") == 1:
-			msg = f"The reference document {self.reference_document} can not be child table."
-			frappe.throw(_(msg), CanNotBeChildDoc)
+			frappe.throw(
+				_("The reference document {0} can not be child table.").format(self.reference_document),
+				CanNotBeChildDoc,
+			)
 
 		if self.reference_document in ["Batch", "Serial No", "Warehouse", "Item"]:
-			msg = f"The reference document {self.reference_document} can not be an Inventory Dimension."
-			frappe.throw(_(msg), CanNotBeDefaultDimension)
+			frappe.throw(
+				_("The reference document {0} can not be an Inventory Dimension.").format(
+					self.reference_document
+				),
+				CanNotBeDefaultDimension,
+			)
 
 	def set_source_and_target_fieldname(self) -> None:
 		if not self.source_fieldname:
@@ -181,6 +210,7 @@ class InventoryDimension(Document):
 			label_start_with = "Source"
 
 		label = self.dimension_name
+		# nosemgrep: python.lang.correctness.useless-comparison.no-strings-as-booleans -- label_start_with is a variable
 		if label_start_with:
 			label = f"{label_start_with} {self.dimension_name}"
 
@@ -384,16 +414,27 @@ def get_evaluated_inventory_dimension(doc, sl_dict, parent_doc=None):
 			) and sl_dict.actual_qty > 0:
 				continue
 
-		evals = {"doc": doc}
-		if parent_doc:
-			evals["parent"] = parent_doc
-
-		if row.condition and not frappe.safe_eval(row.condition, evals):
+		if row.condition and not frappe.safe_eval(row.condition, get_condition_values(doc, parent_doc)):
 			continue
 
 		filter_dimensions.append(row)
 
 	return filter_dimensions
+
+
+def get_condition_values(doc, parent_doc=None):
+	values = {"doc": get_field_values(doc)}
+	if parent_doc:
+		values["parent"] = get_field_values(parent_doc)
+
+	return values
+
+
+def get_field_values(doc):
+	if isinstance(doc, BaseDocument):
+		return frappe._dict(doc.get_valid_dict(sanitize=False, ignore_virtual=True), doctype=doc.doctype)
+
+	return frappe._dict(doc)
 
 
 @request_cache
@@ -437,6 +478,8 @@ def delete_dimension(dimension: str):
 
 @frappe.whitelist()
 def get_parent_fields(child_doctype: str, dimension_name: str):
+	frappe.has_permission("Inventory Dimension", "read", throw=True)
+
 	parent_doctypes = frappe.get_all("DocField", fields=["parent"], filters={"options": child_doctype})
 
 	fields = []

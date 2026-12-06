@@ -2,11 +2,15 @@
 # License: GNU General Public License v3. See license.txt
 
 
+import math
+from decimal import Decimal
+
 import frappe
 from frappe import _
 from frappe.query_builder.functions import IfNull, Max
 from frappe.utils import flt
 
+from erpnext.stock.doctype.warehouse.warehouse import apply_warehouse_filter
 from erpnext.stock.report.stock_ledger.stock_ledger import get_item_group_condition
 
 
@@ -62,7 +66,13 @@ def execute(filters=None):
 					"minimum_qty": flt(child_item_detail.qty),
 					"company": company,
 				}
-				child_row["bundle_qty"] = max(0, child_row["actual_qty"] // child_row["minimum_qty"])
+				# divide as decimals, 1.2 / 0.4 is 2.9999999999999996 in floats
+				child_row["bundle_qty"] = max(
+					0,
+					math.floor(
+						Decimal(str(child_row["actual_qty"])) / Decimal(str(child_row["minimum_qty"]))
+					),
+				)
 				child_rows.append(child_row)
 
 			min_bundle_qty = min(map(lambda d: d["bundle_qty"], child_rows))
@@ -231,19 +241,7 @@ def get_stock_ledger_entries(filters, items):
 	)
 
 	if filters.get("warehouse"):
-		warehouse_details = frappe.db.get_value(
-			"Warehouse", filters.get("warehouse"), ["lft", "rgt"], as_dict=1
-		)
-
-		if warehouse_details:
-			wh = frappe.qb.DocType("Warehouse")
-			query = query.where(
-				sle.warehouse.isin(
-					frappe.qb.from_(wh)
-					.select(wh.name)
-					.where((wh.lft >= warehouse_details.lft) & (wh.rgt <= warehouse_details.rgt))
-				)
-			)
+		query = apply_warehouse_filter(query, sle, filters)
 
 	if filters.get("company"):
 		query = query.where(sle.company == filters.get("company"))
@@ -267,19 +265,7 @@ def get_item_wise_max_posting_datetime(filters, items):
 	)
 
 	if filters.get("warehouse"):
-		warehouse_details = frappe.db.get_value(
-			"Warehouse", filters.get("warehouse"), ["lft", "rgt"], as_dict=1
-		)
-
-		if warehouse_details:
-			wh = frappe.qb.DocType("Warehouse")
-			query = query.where(
-				sle.warehouse.isin(
-					frappe.qb.from_(wh)
-					.select(wh.name)
-					.where((wh.lft >= warehouse_details.lft) & (wh.rgt <= warehouse_details.rgt))
-				)
-			)
+		query = apply_warehouse_filter(query, sle, filters)
 
 	if filters.get("company"):
 		query = query.where(sle.company == filters.get("company"))

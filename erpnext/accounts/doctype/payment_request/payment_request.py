@@ -1,10 +1,11 @@
 import json
+from contextlib import contextmanager
 
 import frappe
 from frappe import _
 from frappe.model.document import Document
 from frappe.query_builder.functions import Sum
-from frappe.utils import flt, nowdate
+from frappe.utils import cint, flt, get_email_address, nowdate
 from frappe.utils.background_jobs import enqueue
 
 from erpnext import get_company_currency
@@ -17,7 +18,7 @@ from erpnext.accounts.doctype.payment_entry.payment_entry import (
 	get_payment_entry,
 )
 from erpnext.accounts.doctype.subscription_plan.subscription_plan import get_plan_rate
-from erpnext.accounts.party import get_party_account
+from erpnext.accounts.party import find_party_account, get_party_account
 from erpnext.accounts.utils import get_account_currency, get_advance_payment_doctypes, get_currency_precision
 from erpnext.utilities import payment_app_import_guard
 
@@ -29,6 +30,23 @@ ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST = [
 	"POS Invoice",
 	"Fees",
 ]
+
+PORTAL_PAYABLE_DOCTYPES = ("Sales Order", "Sales Invoice")
+
+
+@contextmanager
+def run_as_administrator():
+	previous_session = frappe._dict(frappe.session)
+	previous_form_dict = frappe.local.form_dict
+	# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- gateway callback books the payment, restored in finally
+	frappe.set_user("Administrator")
+	try:
+		yield
+	finally:
+		# nosemgrep: frappe-semgrep-rules.rules.security.frappe-setuser -- gateway callback books the payment, restored in finally
+		frappe.set_user(previous_session.user)
+		frappe.local.session.update(previous_session)
+		frappe.local.form_dict = previous_form_dict
 
 
 def _get_payment_gateway_controller(*args, **kwargs):
@@ -97,15 +115,9 @@ class PaymentRequest(Document):
 		party_account_currency: DF.Link | None
 		party_name: DF.Data | None
 		party_type: DF.Link | None
-		payment_account: DF.ReadOnly | None
-		payment_channel: DF.Literal["", "Email", "Phone", "Other"]
-		payment_gateway: DF.ReadOnly | None
-		payment_gateway_account: DF.Link | None
 		payment_order: DF.Link | None
 		payment_reference: DF.Table[PaymentReference]
 		payment_request_type: DF.Literal["Outward", "Inward"]
-		payment_url: DF.Data | None
-		phone_number: DF.Data | None
 		print_format: DF.Literal[None]
 		project: DF.Link | None
 		reference_doctype: DF.Link | None
@@ -136,13 +148,102 @@ class PaymentRequest(Document):
 			self.status = "Draft"
 		self.validate_reference_document()
 		ref_doc = frappe.get_doc(self.reference_doctype, self.reference_name)
-		ref_doc.check_permission("read")
+		if not self.flags.portal_payment:
+			ref_doc.check_permission("read")
 		self.validate_reference_company(ref_doc)
+		self.validate_party(ref_doc)
+		self.validate_payment_account()
+		self.validate_bank_account()
 		self.validate_print_format()
 		self.validate_against_payment_reference()
 		self.validate_payment_request_amount(ref_doc)
 		# self.validate_currency()
 		self.validate_subscription_details()
+
+	def validate_payment_account(self):
+		# these fields are hidden on outward requests, so staff could not correct them
+		if self.payment_request_type != "Inward":
+			return
+
+		if not self.get("payment_gateway") or not self.get("payment_account"):
+			return
+
+		# old drafts keep their gateway values after payments is uninstalled
+		if "payments" not in frappe.get_installed_apps():
+			return
+
+		if not frappe.db.exists(
+			"Payment Gateway Account",
+			{
+				"parent": self.payment_gateway,
+				"parenttype": "Payment Gateway",
+				"company": self.company,
+				"payment_account": self.payment_account,
+			},
+		):
+			frappe.throw(
+				_("Payment Account {0} is not configured under Payment Gateway {1} for company {2}").format(
+					self.payment_account, self.payment_gateway, self.company
+				)
+			)
+
+	def validate_party(self, ref_doc):
+		if not self.party_type:
+			return
+
+		party_field = frappe.scrub(self.party_type)
+		if not ref_doc.meta.has_field(party_field):
+			frappe.throw(
+				_("Party Type {0} is not valid for {1} {2}").format(
+					frappe.bold(_(self.party_type)),
+					_(self.reference_doctype),
+					frappe.bold(self.reference_name),
+				),
+				title=_("Invalid Party Type"),
+			)
+
+		if self.party and self.party != ref_doc.get(party_field):
+			frappe.throw(
+				_("{0} {1} is not the {0} of {2} {3}").format(
+					_(self.party_type),
+					frappe.bold(self.party),
+					_(self.reference_doctype),
+					frappe.bold(self.reference_name),
+				),
+				title=_("Invalid Party"),
+			)
+
+	def validate_bank_account(self):
+		if not self.bank_account:
+			return
+
+		bank_account = frappe.get_cached_value(
+			"Bank Account",
+			self.bank_account,
+			["disabled", "is_company_account", "company", "party_type", "party"],
+			as_dict=True,
+		)
+		if not bank_account or bank_account.disabled:
+			frappe.throw(_("Bank Account {0} is missing or disabled").format(self.bank_account))
+
+		if bank_account.is_company_account:
+			if not self.company or bank_account.company != self.company:
+				frappe.throw(
+					_("Bank Account {0} does not belong to Company {1}").format(
+						self.bank_account, self.company
+					)
+				)
+		elif (
+			not self.party_type
+			or not self.party
+			or bank_account.party_type != self.party_type
+			or bank_account.party != self.party
+		):
+			frappe.throw(
+				_("Bank Account {0} does not belong to {1} {2}").format(
+					self.bank_account, self.party_type, self.party
+				)
+			)
 
 	def validate_against_payment_reference(self):
 		if not self.payment_reference:
@@ -198,8 +299,6 @@ class PaymentRequest(Document):
 			)
 
 	def validate_payment_request_amount(self, ref_doc):
-		if self.payment_reference:
-			return
 		if self.grand_total == 0:
 			frappe.throw(
 				_("{0} cannot be zero").format(self.get_label_from_fieldname("grand_total")),
@@ -207,7 +306,7 @@ class PaymentRequest(Document):
 			)
 
 		if not hasattr(ref_doc, "order_type") or ref_doc.order_type != "Shopping Cart":
-			ref_amount = get_amount(ref_doc, self.payment_account)
+			ref_amount = get_amount(ref_doc, self.get("payment_account"))
 			if not ref_amount:
 				frappe.throw(_("Payment Entry is already created"))
 
@@ -237,15 +336,17 @@ class PaymentRequest(Document):
 		if self.is_a_subscription:
 			amount = 0
 			for subscription_plan in self.subscription_plans:
-				payment_gateway = frappe.db.get_value(
-					"Subscription Plan", subscription_plan.plan, "payment_gateway"
-				)
-				if payment_gateway != self.payment_gateway_account:
-					frappe.throw(
-						_(
-							"The payment gateway account in plan {0} is different from the payment gateway account in this payment request"
-						).format(subscription_plan.name)
+				# these are custom fields of the payments app
+				if self.meta.has_field("payment_gateway"):
+					plan_account = frappe.db.get_value(
+						"Subscription Plan", subscription_plan.plan, ["payment_gateway", "payment_account"]
 					)
+					if plan_account != (self.payment_gateway, self.payment_account):
+						frappe.throw(
+							_(
+								"The payment gateway account in plan {0} is different from the payment gateway account in this payment request"
+							).format(subscription_plan.name)
+						)
 
 				rate = get_plan_rate(subscription_plan.plan, quantity=subscription_plan.qty)
 
@@ -259,33 +360,14 @@ class PaymentRequest(Document):
 				)
 
 	def before_submit(self):
-		if (
-			self.currency != self.party_account_currency
-			and self.party_account_currency == get_company_currency(self.company)
-		):
-			# set outstanding amount in party account currency
-			invoice = frappe.get_value(
-				self.reference_doctype,
-				self.reference_name,
-				["rounded_total", "grand_total", "base_rounded_total", "base_grand_total"],
-				as_dict=1,
-			)
-			grand_total = invoice.get("rounded_total") or invoice.get("grand_total")
-			base_grand_total = invoice.get("base_rounded_total") or invoice.get("base_grand_total")
-			self.outstanding_amount = flt(
-				self.grand_total / grand_total * base_grand_total,
-				self.precision("outstanding_amount"),
-			)
-
-		else:
-			self.outstanding_amount = self.grand_total
+		self.outstanding_amount = get_requested_amount_in_party_account_currency(self)
 
 		if self.payment_request_type == "Outward":
 			self.status = "Initiated"
 		elif self.payment_request_type == "Inward":
 			self.status = "Requested"
 
-		if self.payment_request_type == "Inward" and self.payment_gateway:
+		if self.payment_request_type == "Inward" and self.get("payment_gateway"):
 			if _is_v2_gateway(self.payment_gateway):
 				# New PaymentController flow (v2 gateways)
 				self._process_v2_gateway()
@@ -517,7 +599,7 @@ class PaymentRequest(Document):
 			)
 			data.update({"company": frappe.defaults.get_defaults().company})
 
-		controller = _get_payment_gateway_controller(self.payment_gateway)
+		controller = _get_payment_gateway_controller(self.get("payment_gateway"))
 		controller.validate_transaction_currency(self.currency)
 
 		if hasattr(controller, "validate_minimum_transaction_amount"):
@@ -530,7 +612,7 @@ class PaymentRequest(Document):
 				"description": self.subject,
 				"reference_doctype": "Payment Request",
 				"reference_docname": self.name,
-				"payer_email": self.email_to or frappe.session.user,
+				"payer_email": self.email_to or get_email_address(),
 				"payer_name": data.customer_name,
 				"order_id": self.name,
 				"currency": self.currency,
@@ -579,13 +661,14 @@ class PaymentRequest(Document):
 			self.set_as_paid()
 
 	def set_as_paid(self):
-		if self.payment_channel == "Phone":
+		if self.get("payment_channel") == "Phone":
 			self.db_set({"status": "Paid", "outstanding_amount": 0})
 
 		else:
-			payment_entry = self.create_payment_entry()
-			if self.make_sales_invoice:
-				self.make_invoice()
+			with run_as_administrator():
+				payment_entry = self.create_payment_entry()
+				if self.make_sales_invoice:
+					self.make_invoice()
 
 			return payment_entry
 
@@ -608,18 +691,18 @@ class PaymentRequest(Document):
 			or get_account_currency(party_account)
 		)
 
-		party_amount = bank_amount = self.outstanding_amount
-
+		bank_amount = None
 		if party_account_currency == ref_doc.company_currency and party_account_currency != self.currency:
 			exchange_rate = ref_doc.get("conversion_rate")
+			# Keep the request-currency amount based on the rate used for the reference document.
 			bank_amount = flt(self.outstanding_amount / exchange_rate, self.precision("grand_total"))
 
-		# outstanding amount is already in Part's account currency
+		# The Payment Request outstanding amount is in the party account currency.
 		payment_entry = get_payment_entry(
 			self.reference_doctype,
 			self.reference_name,
-			party_amount=party_amount,
-			bank_account=self.payment_account,
+			party_amount=self.outstanding_amount,
+			bank_account=self.get("payment_account"),
 			bank_amount=bank_amount,
 			created_from_payment_request=True,
 		)
@@ -675,7 +758,7 @@ class PaymentRequest(Document):
 		if not (
 			self.docstatus == 1
 			and self.payment_request_type == "Inward"
-			and self.payment_channel != "Phone"
+			and self.get("payment_channel") != "Phone"
 			and self.status not in ["Initiated", "Paid"]
 		):
 			frappe.throw(_("Payment Link couldn't be sent."))
@@ -716,7 +799,7 @@ class PaymentRequest(Document):
 
 		context = {
 			"doc": frappe.get_doc(self.reference_doctype, self.reference_name),
-			"payment_url": self.payment_url,
+			"payment_url": self.get("payment_url"),
 			"payment_request": self,
 		}
 
@@ -825,14 +908,19 @@ def make_payment_request(**args):
 	"""Make payment request"""
 
 	args = frappe._dict(args)
+	is_portal_payment = args.order_type == "Shopping Cart"
+	if is_portal_payment:
+		args = get_portal_payment_args(args.dt, args.dn, args.submit_doc)
+
 	if args.dt not in ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST:
 		frappe.throw(_("Payment Requests cannot be created against: {0}").format(frappe.bold(args.dt)))
 
 	if args.dn and not isinstance(args.dn, str):
 		frappe.throw(_("Invalid parameter. 'dn' should be of type str"))
 
-	frappe.has_permission("Payment Request", "create", throw=True)
-	frappe.has_permission(args.dt, "read", args.dn, throw=True)
+	if not is_portal_payment:
+		frappe.has_permission("Payment Request", "create", throw=True)
+		frappe.has_permission(args.dt, "read", args.dn, throw=True)
 
 	ref_doc = args.ref_doc or frappe.get_doc(args.dt, args.dn)
 	if not args.get("company"):
@@ -842,7 +930,11 @@ def make_payment_request(**args):
 
 	# Schedule-based PRs are allowed only if no Payment Entry exists for this document.
 	# Any existing Payment Entry forces legacy (amount-based) flow.
-	selected_payment_schedules = frappe.parse_json(args.get("schedules")) if args.get("schedules") else []
+	selected_payment_schedules = (
+		get_selected_payment_schedules(ref_doc, frappe.parse_json(args.get("schedules")))
+		if args.get("schedules")
+		else []
+	)
 
 	# Backend guard:
 	# If any Payment Entry exists, schedule-based PRs are not allowed.
@@ -886,7 +978,7 @@ def make_payment_request(**args):
 					)
 				)
 
-		payment_reference = set_payment_references(args.get("schedules"))
+		payment_reference = set_payment_references(selected_payment_schedules)
 
 	# Determine grand_total
 	if selected_payment_schedules and not has_payment_entry:
@@ -898,11 +990,7 @@ def make_payment_request(**args):
 		frappe.throw(_("Payment Entry is already created"))
 
 	if args.loyalty_points and ref_doc.doctype == "Sales Order":
-		from erpnext.accounts.doctype.loyalty_program.loyalty_program import validate_loyalty_points
-
-		loyalty_amount = validate_loyalty_points(ref_doc, int(args.loyalty_points))  # sets fields on ref_doc
-		ref_doc.db_update()
-		grand_total = grand_total - loyalty_amount
+		grand_total -= apply_loyalty_points(ref_doc, cint(args.loyalty_points))
 	# fetches existing payment request `grand_total` amount
 	existing_payment_request_amount = get_existing_payment_request_amount(ref_doc)
 
@@ -921,10 +1009,13 @@ def make_payment_request(**args):
 				grand_total = validate_and_calculate_grand_total(grand_total, existing_payment_request_amount)
 			else:
 				# If PR's are processed, cancel all of them.
-				cancel_old_payment_requests(ref_doc.doctype, ref_doc.name)
+				cancel_old_payment_requests(
+					ref_doc.doctype, ref_doc.name, ignore_permissions=is_portal_payment
+				)
 		elif not selected_payment_schedules:
 			grand_total = validate_and_calculate_grand_total(grand_total, existing_payment_request_amount)
-	draft_payment_request = frappe.db.get_value(
+	# a portal payer must not pay through a draft prepared by staff
+	draft_payment_request = not is_portal_payment and frappe.db.get_value(
 		"Payment Request",
 		{"reference_doctype": ref_doc.doctype, "reference_name": ref_doc.name, "docstatus": 0},
 	)
@@ -937,11 +1028,12 @@ def make_payment_request(**args):
 			pr.save()
 
 	else:
-		bank_account = (
-			get_party_bank_account(args.get("party_type"), args.get("party"))
-			if args.get("party_type")
-			else ""
+		party_type = args.get("party_type") or (
+			"Supplier" if ref_doc.doctype in ["Purchase Order", "Purchase Invoice"] else "Customer"
 		)
+		party_field = frappe.scrub(party_type)
+		party = ref_doc.get(party_field)
+		bank_account = get_party_bank_account(party_type, party) if args.get("party_type") else ""
 		pr = frappe.new_doc("Payment Request")
 
 		if not args.get("payment_request_type"):
@@ -949,18 +1041,17 @@ def make_payment_request(**args):
 				"Outward" if args.get("dt") in ["Purchase Order", "Purchase Invoice"] else "Inward"
 			)
 
-		party_type = args.get("party_type") or "Customer"
 		party_account_currency = ref_doc.get("party_account_currency")
 
 		if not party_account_currency:
-			party_account = get_party_account(party_type, ref_doc.get(party_type.lower()), ref_doc.company)
+			find_account = find_party_account if is_portal_payment else get_party_account
+			party_account = find_account(party_type, party, ref_doc.company)
 			party_account_currency = get_account_currency(party_account)
 
-		subscription_plans = get_subscription_details(ref_doc.doctype, ref_doc.name)
+		subscription_plans = get_subscription_plans(ref_doc.doctype, ref_doc.name)
 		pr.update(
 			{
-				"payment_gateway_account": gateway_account.get("name"),
-				"payment_gateway": gateway_account.get("payment_gateway"),
+				"payment_gateway": gateway_account.get("parent"),
 				"payment_account": gateway_account.get("payment_account"),
 				"payment_channel": gateway_account.get("payment_channel"),
 				"payment_request_type": args.get("payment_request_type"),
@@ -968,19 +1059,20 @@ def make_payment_request(**args):
 				"party_account_currency": party_account_currency,
 				"grand_total": grand_total,
 				"mode_of_payment": args.mode_of_payment,
-				"email_to": args.recipient_id or ref_doc.owner,
+				"email_to": args.recipient_id or get_email_address(ref_doc.owner),
 				"subject": _("Payment Request for {0}").format(args.dn),
 				"message": gateway_account.get("message") or get_dummy_message(ref_doc),
 				"reference_doctype": ref_doc.doctype,
 				"reference_name": ref_doc.name,
 				"company": ref_doc.get("company"),
 				"party_type": party_type,
-				"party": args.get("party") or ref_doc.get("customer"),
+				"party": party,
 				"bank_account": bank_account,
-				"party_name": args.get("party_name") or ref_doc.get("customer_name"),
-				"make_sales_invoice": (
+				"party_name": ref_doc.get(f"{party_field}_name"),
+				"make_sales_invoice": ref_doc.doctype == "Sales Order"
+				and (
 					args.make_sales_invoice  # new standard
-					or args.order_type == "Shopping Cart"  # compat for webshop app
+					or is_unbilled_shopping_cart_order(args, ref_doc)  # compat for webshop app
 				),
 				"mute_email": (
 					args.mute_email  # new standard
@@ -1017,16 +1109,18 @@ def make_payment_request(**args):
 		for dimension in get_accounting_dimensions():
 			pr.update({dimension: ref_doc.get(dimension)})
 
+		pr.flags.portal_payment = is_portal_payment
+
 		if frappe.db.get_single_value("Accounts Settings", "create_pr_in_draft_status", cache=True):
 			pr.insert(ignore_permissions=True)
 		if args.submit_doc:
 			if pr.get("__unsaved"):
 				pr.insert(ignore_permissions=True)
+			# portal payments are checked in get_portal_payment_args; desk users need their own submit permission
+			pr.flags.ignore_permissions = is_portal_payment
 			pr.submit()
 
 	if args.order_type == "Shopping Cart":
-		if not frappe.in_test:
-			frappe.db.commit()
 		frappe.local.response["type"] = "redirect"
 		frappe.local.response["location"] = pr.get_payment_url()
 
@@ -1036,6 +1130,88 @@ def make_payment_request(**args):
 	return pr.as_dict()
 
 
+def get_portal_payment_args(doctype: str, docname: str, submit_doc: str | int | None) -> frappe._dict:
+	"""Allow a portal user to pay only a submitted order or invoice of their own customer.
+
+	Returns only the arguments the portal Pay button sends, so the rest comes from the document.
+	"""
+	from erpnext.controllers.website_list_for_contact import has_website_permission
+
+	if doctype not in PORTAL_PAYABLE_DOCTYPES or not isinstance(docname, str):
+		frappe.throw_permission_error()
+
+	if not frappe.db.exists(doctype, docname):
+		frappe.throw_permission_error()
+
+	ref_doc = frappe.get_doc(doctype, docname)
+	if ref_doc.docstatus != 1 or not has_website_permission(ref_doc, "read", frappe.session.user):
+		frappe.throw_permission_error()
+
+	return frappe._dict(
+		dt=doctype, dn=docname, order_type="Shopping Cart", submit_doc=submit_doc, ref_doc=ref_doc
+	)
+
+
+def is_unbilled_shopping_cart_order(args: frappe._dict, ref_doc: Document) -> bool:
+	"""Only a Sales Order with something left to bill can get an invoice once it is paid."""
+	return (
+		args.order_type == "Shopping Cart"
+		and ref_doc.doctype == "Sales Order"
+		and flt(ref_doc.get("per_billed")) < 100
+	)
+
+
+def apply_loyalty_points(sales_order, loyalty_points: int) -> float:
+	from erpnext.accounts.doctype.loyalty_program.loyalty_program import validate_loyalty_points
+
+	if sales_order.order_type != "Shopping Cart":
+		frappe.throw(_("Loyalty Points can be redeemed in a Payment Request only for Shopping Cart orders"))
+
+	sales_order.check_permission("write")
+	loyalty_amount = validate_loyalty_points(sales_order, loyalty_points)
+	if loyalty_amount is None:
+		frappe.throw(_("Customer {0} is not enrolled in a Loyalty Program").format(sales_order.customer))
+
+	validate_loyalty_points_used_in_other_orders(sales_order, loyalty_points)
+	sales_order.db_update()
+	return loyalty_amount
+
+
+def validate_loyalty_points_used_in_other_orders(sales_order, loyalty_points: int):
+	from erpnext.accounts.doctype.loyalty_program.loyalty_program import get_loyalty_details
+
+	loyalty_program = frappe.db.get_value("Customer", sales_order.customer, "loyalty_program")
+	available_points = cint(
+		get_loyalty_details(sales_order.customer, loyalty_program, company=sales_order.company).get(
+			"loyalty_points"
+		)
+	)
+
+	so = frappe.qb.DocType("Sales Order")
+	points_in_other_orders = (
+		frappe.qb.from_(so)
+		.select(Sum(so.loyalty_points))
+		.where(
+			(so.customer == sales_order.customer)
+			& (so.company == sales_order.company)
+			& (so.order_type == "Shopping Cart")
+			& (so.docstatus == 1)
+			& (so.per_billed == 0)
+			& (so.status != "Closed")
+			& (so.name != sales_order.name)
+		)
+		.run()[0][0]
+	)
+
+	free_points = max(available_points - cint(points_in_other_orders), 0)
+	if loyalty_points > free_points:
+		frappe.throw(
+			_(
+				"Only {0} Loyalty Points of Customer {1} are free. The other points are used in open Shopping Cart orders."
+			).format(free_points, sales_order.customer)
+		)
+
+
 def apply_payment_references(pr, payment_reference):
 	existing_refs = pr.get("payment_reference") or []
 
@@ -1043,6 +1219,26 @@ def apply_payment_references(pr, payment_reference):
 	new_refs = [r for r in (payment_reference or []) if r.get("payment_schedule") not in existing_ids]
 	pr.set("payment_reference", existing_refs + new_refs)
 	pr.set("grand_total", sum(flt(r.get("amount")) for r in pr.get("payment_reference")))
+
+
+def get_selected_payment_schedules(ref_doc, selected: list) -> list[dict]:
+	"""Return the reference document's own schedule rows for the selected row names."""
+	if not isinstance(selected, list):
+		frappe.throw(_("Invalid parameter. 'schedules' should be a list"))
+
+	schedules = {row.name: row for row in ref_doc.get("payment_schedule") or []}
+	rows = {}
+	for selected_row in selected:
+		name = selected_row.get("name") if isinstance(selected_row, dict) else None
+		if name not in schedules:
+			frappe.throw(
+				_("Payment Schedule {0} does not belong to {1} {2}").format(
+					frappe.bold(name), _(ref_doc.doctype), frappe.bold(ref_doc.name)
+				)
+			)
+		rows[name] = {**schedules[name].as_dict(), "currency": ref_doc.get("currency")}
+
+	return list(rows.values())
 
 
 def set_payment_references(payment_schedules):
@@ -1144,7 +1340,7 @@ def get_irequest_status(payment_requests: None | list = None) -> list:
 	return res
 
 
-def cancel_old_payment_requests(ref_dt, ref_dn):
+def cancel_old_payment_requests(ref_dt, ref_dn, ignore_permissions=False):
 	PR = frappe.qb.DocType("Payment Request")
 
 	if res := (
@@ -1161,7 +1357,7 @@ def cancel_old_payment_requests(ref_dt, ref_dn):
 		else:
 			for x in res:
 				doc = frappe.get_doc("Payment Request", x.name)
-				doc.flags.ignore_permissions = True
+				doc.flags.ignore_permissions = ignore_permissions
 				doc.cancel()
 
 				if ireqs := get_irequests_of_payment_request(doc.name):
@@ -1198,18 +1394,32 @@ def get_existing_payment_request_amount(ref_doc, statuses: list | None = None) -
 
 def get_gateway_details(args):  # nosemgrep
 	"""
-	Return gateway and payment account of default payment gateway
+	Return gateway and payment account of the named or default payment gateway
 	"""
-	gateway_account = args.get("payment_gateway_account", {"is_default": 1, "company": args.company})
-	return get_payment_gateway_account(gateway_account)
+	if "payments" not in frappe.get_installed_apps():
+		return
+
+	filters = {"parenttype": "Payment Gateway", "company": args.company}
+	if args.get("payment_gateway_account"):
+		# migrated rows keep their old names, so callers of the old argument get the same row
+		filters = {"parenttype": "Payment Gateway", "name": args.payment_gateway_account}
+	elif args.get("payment_gateway"):
+		filters["parent"] = args.payment_gateway
+		if args.get("payment_account"):
+			filters["payment_account"] = args.payment_account
+	else:
+		filters["is_default"] = 1
+
+	return get_payment_gateway_account(filters)
 
 
 def get_payment_gateway_account(filter):
 	return frappe.db.get_value(
 		"Payment Gateway Account",
 		filter,
-		["name", "payment_gateway", "payment_account", "payment_channel", "message"],
+		["parent", "payment_account", "payment_channel", "message"],
 		as_dict=1,
+		order_by="is_default desc, creation asc",
 	)
 
 
@@ -1217,9 +1427,7 @@ def get_payment_gateway_account(filter):
 def get_print_format_list(ref_doctype: str):
 	print_format_list = ["Standard"]
 
-	print_format_list.extend(
-		[p.name for p in frappe.get_all("Print Format", filters={"doc_type": ref_doctype})]
-	)
+	print_format_list.extend(frappe.get_list("Print Format", filters={"doc_type": ref_doctype}, pluck="name"))
 
 	return {"print_format": print_format_list}
 
@@ -1231,6 +1439,40 @@ def make_payment_entry(docname: str):
 	return doc.create_payment_entry(submit=False).as_dict()
 
 
+def get_requested_amount_in_party_account_currency(doc) -> float:
+	"""Return the total requested amount converted to party account currency when applicable."""
+	company = doc.get("company")
+	if (
+		doc.get("currency") != doc.get("party_account_currency")
+		and doc.get("party_account_currency") == get_company_currency(company)
+		and doc.get("reference_doctype")
+		and doc.get("reference_name")
+	):
+		invoice = frappe.get_value(
+			doc.get("reference_doctype"),
+			doc.get("reference_name"),
+			["rounded_total", "grand_total", "base_rounded_total", "base_grand_total"],
+			as_dict=1,
+		)
+		if invoice:
+			grand_total = invoice.get("rounded_total") or invoice.get("grand_total")
+			base_grand_total = invoice.get("base_rounded_total") or invoice.get("base_grand_total")
+			if grand_total:
+				precision = (
+					doc.precision("outstanding_amount")
+					if callable(getattr(doc, "precision", None))
+					else frappe.get_precision(
+						"Payment Request", "outstanding_amount", currency=doc.get("party_account_currency")
+					)
+				)
+				return flt(
+					flt(doc.get("grand_total")) / grand_total * base_grand_total,
+					precision,
+				)
+
+	return flt(doc.get("grand_total"))
+
+
 def update_payment_requests_as_per_pe_references(references=None, cancel=False):
 	"""
 	Update Payment Request's `Status` and `Outstanding Amount` based on Payment Entry Reference's `Allocated Amount`.
@@ -1239,18 +1481,12 @@ def update_payment_requests_as_per_pe_references(references=None, cancel=False):
 		return
 
 	precision = frappe.get_precision("Payment Entry Reference", "allocated_amount")
-	referenced_payment_requests = frappe.get_all(
-		"Payment Request",
-		filters={"name": ["in", {row.payment_request for row in references if row.payment_request}]},
-		fields=[
-			"name",
-			"grand_total",
-			"outstanding_amount",
-			"payment_request_type",
-		],
-	)
-
-	referenced_payment_requests = {pr.name: pr for pr in referenced_payment_requests}
+	referenced_payment_requests = {
+		pr.name: pr
+		for pr in get_payment_requests_with_total_requested(
+			list({row.payment_request for row in references if row.payment_request})
+		)
+	}
 	doc_updates = {}
 
 	for ref in references:
@@ -1277,23 +1513,46 @@ def update_payment_requests_as_per_pe_references(references=None, cancel=False):
 				title=_("Invalid Allocated Amount"),
 			)
 
-		# determine status
-		if new_outstanding_amount == payment_request["grand_total"]:
-			status = "Initiated" if payment_request["payment_request_type"] == "Outward" else "Requested"
-		elif new_outstanding_amount == 0:
-			status = "Paid"
-		elif new_outstanding_amount > 0:
-			status = "Partially Paid"
-
 		# prepare bulk update data
 		doc_updates[ref.payment_request] = {
 			"outstanding_amount": new_outstanding_amount,
-			"status": status,
+			"status": get_payment_request_status(
+				payment_request, new_outstanding_amount, payment_request.total_requested, precision
+			),
 		}
 
 	# bulk update all payment requests
 	if doc_updates:
 		frappe.db.bulk_update("Payment Request", doc_updates)
+
+
+def get_payment_requests_with_total_requested(names: list[str]) -> list[frappe._dict]:
+	payment_requests = frappe.get_all(
+		"Payment Request",
+		filters={"name": ["in", names]},
+		fields=[
+			"name",
+			"grand_total",
+			"outstanding_amount",
+			"payment_request_type",
+			"currency",
+			"party_account_currency",
+			"company",
+			"reference_doctype",
+			"reference_name",
+		],
+	)
+	for payment_request in payment_requests:
+		payment_request.total_requested = get_requested_amount_in_party_account_currency(payment_request)
+
+	return payment_requests
+
+
+def get_payment_request_status(payment_request, outstanding_amount, total_requested, precision):
+	if total_requested > 0 and flt(outstanding_amount, precision) >= flt(total_requested, precision):
+		return "Initiated" if payment_request.payment_request_type == "Outward" else "Requested"
+
+	return "Paid" if outstanding_amount <= 0 else "Partially Paid"
 
 
 def get_dummy_message(doc):
@@ -1321,7 +1580,10 @@ def get_dummy_message(doc):
 @frappe.whitelist()
 def get_subscription_details(reference_doctype: str, reference_name: str) -> list[dict]:
 	frappe.has_permission(reference_doctype, "read", reference_name, throw=True)
+	return get_subscription_plans(reference_doctype, reference_name)
 
+
+def get_subscription_plans(reference_doctype: str, reference_name: str) -> list[dict]:
 	if not frappe.get_meta(reference_doctype).has_field("subscription"):
 		return []
 
@@ -1346,12 +1608,14 @@ def make_payment_order(source_name: str, target_doc: str | dict | Document | Non
 
 	def set_missing_values(source, target):
 		target.payment_order_type = "Payment Request"
+		target.company = target.company or source.company
 		target.append(
 			"references",
 			{
 				"reference_doctype": source.reference_doctype,
 				"reference_name": source.reference_name,
-				"amount": source.grand_total,
+				# Journal Entry debits the supplier in party account currency.
+				"amount": source.outstanding_amount,
 				"supplier": source.party,
 				"payment_request": source_name,
 				"mode_of_payment": source.mode_of_payment,
@@ -1366,6 +1630,8 @@ def make_payment_order(source_name: str, target_doc: str | dict | Document | Non
 		{
 			"Payment Request": {
 				"doctype": "Payment Order",
+				# keep the company of an existing order; references are validated against it
+				"field_no_map": ["company"] if target_doc else [],
 			}
 		},
 		target_doc,
@@ -1385,6 +1651,38 @@ def validate_payment(doc, method=None):
 		_("The Payment Request {0} is already paid, cannot process payment twice").format(
 			doc.reference_docname
 		)
+	)
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def get_bank_account_query(
+	doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict
+):
+	filters = frappe._dict(filters or {})
+	if not filters.company and not (filters.party_type and filters.party):
+		return []
+
+	bank_account = frappe.qb.DocType("Bank Account")
+	ownership = bank_account.name == ""
+	if filters.company:
+		ownership = (bank_account.is_company_account == 1) & (bank_account.company == filters.company)
+	if filters.party_type and filters.party:
+		ownership |= (
+			(bank_account.is_company_account == 0)
+			& (bank_account.party_type == filters.party_type)
+			& (bank_account.party == filters.party)
+		)
+
+	return (
+		frappe.qb.get_query("Bank Account", fields=["name", "bank", "account"], ignore_permissions=False)
+		.where(bank_account.disabled == 0)
+		.where(ownership)
+		.where(bank_account[searchfield].like(f"%{txt}%"))
+		.orderby(bank_account.name)
+		.limit(page_len)
+		.offset(start)
+		.run(as_list=True)
 	)
 
 
@@ -1477,3 +1775,28 @@ def get_existing_payment_references(reference_name):
 	).run(as_dict=True)
 
 	return result
+
+
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def get_payment_account(doctype: str, txt: str, searchfield: str, start: int, page_len: int, filters: dict):
+	frappe.has_permission("Payment Gateway", "read", throw=True)
+
+	filters = frappe._dict(filters or {})
+	if not filters.payment_gateway:
+		return []
+
+	account = frappe.qb.DocType("Payment Gateway Account")
+	query = (
+		frappe.qb.from_(account)
+		.select(account.payment_account)
+		.where(account.parent == filters.payment_gateway)
+		.where(account.parenttype == "Payment Gateway")
+		.where(account.payment_account.like(f"%{txt}%"))
+		.limit(page_len)
+		.offset(start)
+	)
+	if filters.company:
+		query = query.where(account.company == filters.company)
+
+	return query.run()

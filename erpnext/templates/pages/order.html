@@ -22,10 +22,13 @@
 			</button>
 			<ul class="dropdown-menu dropdown-menu-right" role="menu">
 				{% if doc.doctype == 'Purchase Order' and show_make_pi_button %}
-					<a class="dropdown-item"
-						href="/api/method/erpnext.buying.doctype.purchase_order.mapper.make_purchase_invoice_from_portal?purchase_order_name={{ doc.name }}"
-						data-action="make_purchase_invoice">{{ _("Make Purchase Invoice") }}
-					</a>
+					<form action="/api/method/erpnext.buying.doctype.purchase_order.mapper.make_purchase_invoice_from_portal" method="post">
+						<input type="hidden" name="csrf_token" value="{{ csrf_token | e }}">
+						<input type="hidden" name="purchase_order_name" value="{{ doc.name | e }}">
+						<button type="submit" class="dropdown-item" data-action="make_purchase_invoice">
+							{{ _("Make Purchase Invoice") }}
+						</button>
+					</form>
 				{% endif %}
 				<a class="dropdown-item"
 					href='/printview?doctype={{ doc.doctype}}&name={{ doc.name }}&format={{ print_format }}' target="_blank"
@@ -37,12 +40,17 @@
 		{% if show_pay_button %}
 			<div class="form-column col-sm-6">
 				<div class="page-header-actions-block" data-html-block="header-actions">
-					<p>
-						<a href="/api/method/erpnext.accounts.doctype.payment_request.payment_request.make_payment_request?dn={{ doc.name }}&dt={{ doc.doctype }}&submit_doc=1&order_type=Shopping Cart"
+					<form action="/api/method/erpnext.accounts.doctype.payment_request.payment_request.make_payment_request" method="post">
+						<input type="hidden" name="csrf_token" value="{{ csrf_token | e }}">
+						<input type="hidden" name="dn" value="{{ doc.name | e }}">
+						<input type="hidden" name="dt" value="{{ doc.doctype | e }}">
+						<input type="hidden" name="submit_doc" value="1">
+						<input type="hidden" name="order_type" value="Shopping Cart">
+						<button type="submit"
 							class="btn btn-primary btn-sm" id="pay-for-order">
 							{{ _("Pay", null, "Amount") }} {{ pay_amount }}
-						</a>
-					</p>
+						</button>
+					</form>
 				</div>
 			</div>
 		{% endif %}
@@ -88,7 +96,7 @@
 
 		<div class="order-container mt-4">
 			<!-- items -->
-			<div class="w-100">
+			<div class="w-full">
 				<div class="order-items order-item-header mb-1 row text-muted">
 					<span class="col-5">
 						{{ _("Item") }}
@@ -104,19 +112,19 @@
 					</span>
 				</div>
 				{% for d in doc.items %}
-				<div class="order-items row align-items-center">
+				<div class="order-items row items-center">
 					<span class="order-item-name col-5 pr-0">
 						{{ item_name_and_description(d) }}
 					</span>
 
 					<span class="d-s-n col-3 pl-10">
-						{{ d.get_formatted("qty") }}
+						{% if d.qty is number %}{{ d.get_formatted("qty") }}{% endif %}
 					</span>
 					<span class="order-rate pl-4 col-2">
-						{{ d.get_formatted("rate") }}
+						{% if d.rate is number %}{{ d.get_formatted("rate") }}{% endif %}
 					</span>
 					<span class="col-2 text-right">
-						{{ d.get_formatted("amount") }}
+						{% if d.amount is number %}{{ d.get_formatted("amount") }}{% endif %}
 					</span>
 				</div>
 				{% endfor %}
@@ -151,7 +159,7 @@
 	{% if doc.terms %}
 		<div class="terms-and-condition text-muted small">
 			<hr>
-			<p>{{ frappe.sanitize_html(doc.terms) }}</p>
+			<p>{{ frappe.sanitize_html(doc.terms, always_sanitize=True) }}</p>
 		</div>
 	{% endif %}
 {% endblock %}
@@ -164,7 +172,7 @@
 					{{ product_image(d.thumbnail or d.image, no_border=True) }}
 				{% else %}
 					<div class="no-image-cart-item" style="min-height: 100px;">
-						{{ frappe.utils.get_abbr(d.item_name) or "NA" }}
+						{{ d.item_name is string and frappe.utils.get_abbr(d.item_name) or "NA" }}
 					</div>
 				{% endif %}
 			</div>
@@ -175,7 +183,7 @@
 				{{ html2text(d.description or  "") | truncate(140) }}
 			</div>
 			<span class="text-muted mt-2 d-l-n order-qty">
-				{{ _("Qty ") }}({{ d.get_formatted("qty") }})
+				{{ _("Qty ") }}({% if d.qty is number %}{{ d.get_formatted("qty") }}{% endif %})
 			</span>
 		</div>
 	</div>

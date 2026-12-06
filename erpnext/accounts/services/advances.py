@@ -26,11 +26,14 @@ from erpnext.setup.utils import get_exchange_rate
 
 def set_advances(doc) -> None:
 	"""Populate the advances child table from open advance entries."""
+	doc.set("advances", [])
+	if doc.get("is_return"):
+		return
+
 	res = get_advance_entries(
 		doc, include_unallocated=not frappe.utils.cint(doc.get("only_include_allocated_payments"))
 	)
 
-	doc.set("advances", [])
 	advance_allocated = 0
 	for d in res:
 		if doc.get("party_account_currency") == doc.company_currency:
@@ -70,14 +73,17 @@ def get_advance_entries(doc, include_unallocated: bool = True) -> list:
 		amount_field = "credit_in_account_currency"
 		order_field = "sales_order"
 		order_doctype = "Sales Order"
-		party_account.append(doc.debit_to)
+		party_account_field = "debit_to"
 	else:
 		party_type = "Supplier"
 		party = doc.supplier
 		amount_field = "debit_in_account_currency"
 		order_field = "purchase_order"
 		order_doctype = "Purchase Order"
-		party_account.append(doc.credit_to)
+		party_account_field = "credit_to"
+
+	validate_party_account_company(doc, party_account_field)
+	party_account.append(doc.get(party_account_field))
 
 	party_accounts = get_party_account(party_type, party=party, company=doc.company, include_advance=True)
 
@@ -168,6 +174,7 @@ def set_total_advance_paid(doc) -> None:
 		advance = advance[0]
 		advance_paid = flt(advance.amount, doc.precision("advance_paid"))
 		if advance.account_currency:
+			doc.party_account_currency = advance.account_currency
 			frappe.db.set_value(doc.doctype, doc.name, "party_account_currency", advance.account_currency)
 
 	doc.db_set("advance_paid", advance_paid)
@@ -179,7 +186,7 @@ def set_advance_payment_status(doc) -> None:
 	new_status = None
 
 	PaymentRequest = frappe.qb.DocType("Payment Request")
-	paid_amount = frappe.get_value(
+	requested_paid_amount = frappe.get_value(
 		doctype="Payment Request",
 		filters={
 			"reference_doctype": doc.doctype,
@@ -189,14 +196,35 @@ def set_advance_payment_status(doc) -> None:
 		fieldname=Sum(PaymentRequest.grand_total - PaymentRequest.outstanding_amount),
 	)
 
+	advance_paid = flt(doc.get("advance_paid"))
+	if advance_paid and doc.get("party_account_currency") != doc.get("currency"):
+		exchange_rate = get_exchange_rate(
+			doc.party_account_currency, doc.company_currency, doc.transaction_date
+		)
+		if not exchange_rate:
+			frappe.throw(
+				_("Unable to find exchange rate from {0} to {1} on {2}").format(
+					doc.party_account_currency, doc.company_currency, doc.transaction_date
+				)
+			)
+		advance_paid = advance_paid * exchange_rate / doc.conversion_rate
+
+	# Payment Requests can cover the same advances, so do not add the amounts.
+	# Keep their paid amount as a fallback after advances are moved to invoices.
+	paid_amount = max(advance_paid, flt(requested_paid_amount))
+
 	if not paid_amount:
 		if doc.doctype in get_advance_payment_doctypes(payment_type="receivable"):
-			new_status = "Not Requested" if paid_amount is None else "Requested"
+			new_status = "Not Requested" if requested_paid_amount is None else "Requested"
 		elif doc.doctype in get_advance_payment_doctypes(payment_type="payable"):
-			new_status = "Not Initiated" if paid_amount is None else "Initiated"
+			new_status = "Not Initiated" if requested_paid_amount is None else "Initiated"
 	else:
 		total_amount = doc.get("rounded_total") or doc.get("grand_total")
-		new_status = "Fully Paid" if paid_amount == total_amount else "Partially Paid"
+		new_status = (
+			"Fully Paid"
+			if flt(paid_amount, doc.precision("grand_total")) >= total_amount
+			else "Partially Paid"
+		)
 
 	if new_status == doc.advance_payment_status:
 		return
@@ -507,6 +535,23 @@ def get_common_query(
 	q = q.limit(limit) if limit else q
 
 	return q
+
+
+def validate_party_account_company(doc, fieldname: str) -> None:
+	"""Advances are looked up by this account, so it must belong to the document's company."""
+	account = doc.get(fieldname)
+	if not account:
+		return
+
+	if isinstance(account, str) and frappe.get_cached_value("Account", account, "company") == doc.company:
+		return
+
+	frappe.throw(
+		_("{0} account {1} does not belong to company {2}").format(
+			frappe.bold(_(doc.meta.get_label(fieldname))), frappe.bold(account), frappe.bold(doc.company)
+		),
+		title=_("Invalid Account"),
+	)
 
 
 def _set_je_amounts(entry, amount, default_amount=None, is_credit=True):

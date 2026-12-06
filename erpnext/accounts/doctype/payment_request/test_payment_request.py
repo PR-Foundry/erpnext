@@ -4,14 +4,29 @@
 import json
 import re
 import sys
+from itertools import product
 from unittest.mock import MagicMock, patch
 
 import frappe
-from frappe.utils import add_days, nowdate
+from frappe.core.doctype.user_permission.test_user_permission import create_user
+from frappe.query_builder.functions import Sum
+from frappe.tests import change_settings
+from frappe.utils import add_days, cint, nowdate
 
+from erpnext.accounts.default_accounts import (
+	ADVANCE_PAID,
+	ADVANCE_RECEIVED,
+	EXCHANGE_GAIN_LOSS,
+	WRITE_OFF,
+	set_default_account,
+)
+from erpnext.accounts.doctype.account.test_account import create_account
+from erpnext.accounts.doctype.loyalty_program.loyalty_program import get_loyalty_details
 from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
 from erpnext.accounts.doctype.payment_entry.test_payment_entry import create_payment_terms_template
 from erpnext.accounts.doctype.payment_request.payment_request import (
+	get_payment_account,
+	get_print_format_list,
 	get_subscription_details,
 	make_payment_request,
 )
@@ -22,10 +37,16 @@ from erpnext.accounts.doctype.subscription.test_subscription import (
 	create_subscription,
 	make_plans,
 )
+from erpnext.accounts.utils import create_payment_gateway_account
+from erpnext.buying.doctype.purchase_order.mapper import (
+	make_purchase_invoice as make_purchase_invoice_from_order,
+)
 from erpnext.buying.doctype.purchase_order.test_purchase_order import create_purchase_order
+from erpnext.selling.doctype.sales_order.mapper import make_sales_invoice
 from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
 from erpnext.setup.utils import get_exchange_rate
 from erpnext.stock.doctype.item.test_item import make_item
+from erpnext.tests.permission_test_utils import as_user, make_fenced_user
 from erpnext.tests.utils import ERPNextTestSuite
 
 PAYMENT_URL = "https://example.com/payment"
@@ -34,42 +55,46 @@ GET_PAYMENT_URL_MOCK = MagicMock(return_value=PAYMENT_URL)
 GET_PAYMENT_GATEWAY_CONTROLLER_MOCK = MagicMock()
 
 payment_gateways = [
-	{"doctype": "Payment Gateway", "gateway": "_Test Gateway"},
-	{"doctype": "Payment Gateway", "gateway": "_Test Gateway Phone"},
-	{"doctype": "Payment Gateway", "gateway": "_Test Gateway Other"},
-]
-
-payment_method = [
 	{
-		"doctype": "Payment Gateway Account",
-		"is_default": 1,
-		"payment_gateway": "_Test Gateway",
-		"payment_account": "_Test Bank - _TC",
-		"currency": "INR",
-		"company": "_Test Company",
+		"doctype": "Payment Gateway",
+		"gateway": "_Test Gateway",
+		"payment_gateway_account": [
+			{
+				"is_default": 1,
+				"payment_account": "_Test Bank - _TC",
+				"currency": "INR",
+				"company": "_Test Company",
+			},
+			{
+				"payment_account": "_Test Bank USD - _TC",
+				"currency": "USD",
+				"company": "_Test Company",
+			},
+		],
 	},
 	{
-		"doctype": "Payment Gateway Account",
-		"payment_gateway": "_Test Gateway",
-		"payment_account": "_Test Bank USD - _TC",
-		"currency": "USD",
-		"company": "_Test Company",
+		"doctype": "Payment Gateway",
+		"gateway": "_Test Gateway Other",
+		"payment_gateway_account": [
+			{
+				"payment_account": "_Test Bank USD - _TC",
+				"payment_channel": "Other",
+				"currency": "USD",
+				"company": "_Test Company",
+			}
+		],
 	},
 	{
-		"doctype": "Payment Gateway Account",
-		"payment_gateway": "_Test Gateway Other",
-		"payment_account": "_Test Bank USD - _TC",
-		"payment_channel": "Other",
-		"currency": "USD",
-		"company": "_Test Company",
-	},
-	{
-		"doctype": "Payment Gateway Account",
-		"payment_gateway": "_Test Gateway Phone",
-		"payment_account": "_Test Bank USD - _TC",
-		"payment_channel": "Phone",
-		"currency": "USD",
-		"company": "_Test Company",
+		"doctype": "Payment Gateway",
+		"gateway": "_Test Gateway Phone",
+		"payment_gateway_account": [
+			{
+				"payment_account": "_Test Bank USD - _TC",
+				"payment_channel": "Phone",
+				"currency": "USD",
+				"company": "_Test Company",
+			}
+		],
 	},
 ]
 
@@ -88,21 +113,10 @@ payment_method = [
 )
 class TestPaymentRequest(ERPNextTestSuite):
 	def setUp(self):
-		for payment_gateway in payment_gateways:
-			if not frappe.db.get_value("Payment Gateway", payment_gateway["gateway"], "name"):
-				frappe.get_doc(payment_gateway).insert(ignore_permissions=True)
-
-		for method in payment_method:
-			if not frappe.db.get_value(
-				"Payment Gateway Account",
-				{
-					"payment_gateway": method["payment_gateway"],
-					"currency": method["currency"],
-					"company": method["company"],
-				},
-				"name",
-			):
-				frappe.get_doc(method).insert(ignore_permissions=True)
+		if frappe.db.table_exists("Payment Gateway"):
+			for payment_gateway in payment_gateways:
+				if not frappe.db.get_value("Payment Gateway", payment_gateway["gateway"], "name"):
+					frappe.get_doc(payment_gateway).insert(ignore_permissions=True)
 
 		for mock in (SEND_EMAIL_MOCK, GET_PAYMENT_URL_MOCK, GET_PAYMENT_GATEWAY_CONTROLLER_MOCK):
 			mock.reset_mock()
@@ -110,6 +124,9 @@ class TestPaymentRequest(ERPNextTestSuite):
 		self.get_payment_url = GET_PAYMENT_URL_MOCK
 		self._get_payment_gateway_controller = GET_PAYMENT_GATEWAY_CONTROLLER_MOCK
 
+	@ERPNextTestSuite.change_settings(
+		"Accounts Settings", {"allow_multi_currency_invoices_against_single_party_account": 1}
+	)
 	def test_payment_request_linkings(self):
 		so_inr = make_sales_order(currency="INR", do_not_save=True)
 		so_inr.disable_rounded_total = 1
@@ -119,7 +136,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dt="Sales Order",
 			dn=so_inr.name,
 			recipient_id="saurabh@erpnext.com",
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 		)
 
 		self.assertEqual(pr.reference_doctype, "Sales Order")
@@ -133,7 +151,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dt="Sales Invoice",
 			dn=si_usd.name,
 			recipient_id="saurabh@erpnext.com",
-			payment_gateway_account="_Test Gateway - USD - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 		)
 
 		self.assertEqual(pr.reference_doctype, "Sales Invoice")
@@ -146,7 +165,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 		pr = make_payment_request(
 			dt="Sales Order",
 			dn=so.name,
-			payment_gateway_account="_Test Gateway Other - USD - _TC",
+			payment_gateway="_Test Gateway Other",
+			payment_account="_Test Bank USD - _TC",
 			submit_doc=True,
 			return_doc=True,
 		)
@@ -161,7 +181,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 		pr = make_payment_request(
 			dt="Sales Order",
 			dn=so.name,
-			payment_gateway_account="_Test Gateway - USD - _TC",  # email channel
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			submit_doc=False,
 			return_doc=True,
 		)
@@ -179,7 +200,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 		pr = make_payment_request(
 			dt="Sales Order",
 			dn=so.name,
-			payment_gateway_account="_Test Gateway Phone - USD - _TC",
+			payment_gateway="_Test Gateway Phone",
+			payment_account="_Test Bank USD - _TC",
 			submit_doc=True,
 			return_doc=True,
 		)
@@ -196,7 +218,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 		pr = make_payment_request(
 			dt="Sales Order",
 			dn=so.name,
-			payment_gateway_account="_Test Gateway - USD - _TC",  # email channel
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			submit_doc=True,
 			return_doc=True,
 		)
@@ -217,7 +240,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 		pr = make_payment_request(
 			dt="Sales Order",
 			dn=so.name,
-			payment_gateway_account="_Test Gateway - USD - _TC",  # email channel
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			make_sales_invoice=True,
 			mute_email=True,
 			submit_doc=True,
@@ -248,7 +272,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			party="_Test Supplier USD",
 			recipient_id="user@example.com",
 			mute_email=1,
-			payment_gateway_account="_Test Gateway - USD - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			submit_doc=1,
 			return_doc=1,
 		)
@@ -273,7 +298,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dn=purchase_invoice.name,
 			recipient_id="user@example.com",
 			mute_email=1,
-			payment_gateway_account="_Test Gateway - USD - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			return_doc=1,
 		)
 
@@ -292,7 +318,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dn=purchase_invoice.name,
 			recipient_id="user@example.com",
 			mute_email=1,
-			payment_gateway_account="_Test Gateway - USD - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			return_doc=1,
 		)
 
@@ -304,10 +331,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 		self.assertEqual(purchase_invoice.status, "Paid")
 
 	def test_payment_entry(self):
-		frappe.db.set_value(
-			"Company", "_Test Company", "exchange_gain_loss_account", "_Test Exchange Gain/Loss - _TC"
-		)
-		frappe.db.set_value("Company", "_Test Company", "write_off_account", "_Test Write Off - _TC")
+		set_default_account("_Test Company", EXCHANGE_GAIN_LOSS, "_Test Exchange Gain/Loss - _TC")
+		set_default_account("_Test Company", WRITE_OFF, "_Test Write Off - _TC")
 		frappe.db.set_value("Company", "_Test Company", "cost_center", "_Test Cost Center - _TC")
 
 		so_inr = make_sales_order(currency="INR")
@@ -316,7 +341,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dn=so_inr.name,
 			recipient_id="saurabh@erpnext.com",
 			mute_email=1,
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 			submit_doc=1,
 			return_doc=1,
 		)
@@ -338,7 +364,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dn=si_usd.name,
 			recipient_id="saurabh@erpnext.com",
 			mute_email=1,
-			payment_gateway_account="_Test Gateway - USD - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			submit_doc=1,
 			return_doc=1,
 		)
@@ -386,7 +413,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dn=si_usd.name,
 			recipient_id="saurabh@erpnext.com",
 			mute_email=1,
-			payment_gateway_account="_Test Gateway - USD - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			submit_doc=1,
 			return_doc=1,
 		)
@@ -443,6 +471,99 @@ class TestPaymentRequest(ERPNextTestSuite):
 		self.assertEqual(pe.paid_amount, 800)
 		self.assertEqual(pe.base_received_amount, 800)
 		self.assertEqual(pe.received_amount, 10)
+
+	def test_payment_entry_from_request_uses_bank_account_currency(self):
+		invoice = create_sales_invoice(
+			customer="_Test Customer USD",
+			debit_to="_Test Receivable USD - _TC",
+			currency="USD",
+			conversion_rate=get_exchange_rate("USD", "INR"),
+			qty=1,
+			rate=200,
+		)
+		payment_request = make_payment_request(
+			dt="Sales Invoice",
+			dn=invoice.name,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+		)
+
+		payment_entry = payment_request.create_payment_entry(submit=False)
+		self.assertEqual(payment_entry.paid_amount, 200)
+		self.assertEqual(payment_entry.received_amount, invoice.base_grand_total)
+		self.assertEqual(payment_entry.base_paid_amount, invoice.base_grand_total)
+		self.assertEqual(payment_entry.base_received_amount, invoice.base_grand_total)
+
+		payment_entry.submit()
+		self.assertEqual(invoice.reload().outstanding_amount, 0)
+		self.assertEqual(payment_request.reload().status, "Paid")
+
+		payment_entry.cancel()
+		self.assertEqual(invoice.reload().outstanding_amount, invoice.grand_total)
+		self.assertEqual(payment_request.reload().outstanding_amount, payment_request.grand_total)
+
+	@ERPNextTestSuite.change_settings(
+		"Accounts Settings", {"allow_multi_currency_invoices_against_single_party_account": 1}
+	)
+	def test_payment_request_preserves_requested_amount_after_exchange_rate_change(self):
+		invoice = create_sales_invoice(
+			customer="_Test Customer",
+			debit_to="Debtors - _TC",
+			currency="USD",
+			conversion_rate=80,
+			qty=1,
+			rate=10,
+		)
+		payment_request = make_payment_request(
+			dt="Sales Invoice",
+			dn=invoice.name,
+			recipient_id="saurabh@erpnext.com",
+			mute_email=1,
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
+			submit_doc=1,
+			return_doc=1,
+		)
+
+		self.assertEqual(payment_request.grand_total, 10)
+		self.assertEqual(payment_request.outstanding_amount, 800)
+		self.assertEqual(payment_request.party_account_currency, "INR")
+
+		frappe.db.delete(
+			"Currency Exchange",
+			{"date": nowdate(), "from_currency": "USD", "to_currency": "INR"},
+		)
+		frappe.get_doc(
+			{
+				"doctype": "Currency Exchange",
+				"date": nowdate(),
+				"from_currency": "USD",
+				"to_currency": "INR",
+				"exchange_rate": 100,
+				"for_buying": 1,
+				"for_selling": 1,
+			}
+		).insert()
+
+		payment_entry = payment_request.create_payment_entry(submit=False)
+		self.assertEqual(payment_entry.paid_amount, 800)
+		self.assertEqual(payment_entry.received_amount, 10)
+
+		payment_entry.submit()
+		self.assertEqual(invoice.reload().outstanding_amount, 0)
+		self.assertEqual(payment_request.reload().status, "Paid")
+		self.assertEqual(payment_entry.reload().received_amount, 10)
+		gl_entries = frappe.get_all(
+			"GL Entry",
+			filters={"voucher_type": "Payment Entry", "voucher_no": payment_entry.name},
+			fields=["debit", "credit"],
+		)
+		self.assertAlmostEqual(sum(row.debit - row.credit for row in gl_entries), 0, places=2)
+
+		payment_entry.cancel()
+		self.assertEqual(invoice.reload().outstanding_amount, 800)
+		self.assertEqual(payment_request.reload().outstanding_amount, 800)
 
 	def test_multiple_payment_if_partially_paid_for_same_currency(self):
 		so = make_sales_order(currency="INR", qty=1, rate=1000)
@@ -728,6 +849,135 @@ class TestPaymentRequest(ERPNextTestSuite):
 		so.load_from_db()
 		self.assertEqual(so.advance_payment_status, "Requested")
 
+	def test_payment_cancel_process_multi_currency(self):
+		frappe.db.set_single_value(
+			"Accounts Settings", "allow_multi_currency_invoices_against_single_party_account", 1
+		)
+
+		po = create_purchase_order(
+			company="_Test Company",
+			supplier="_Test Supplier",
+			currency="USD",
+			qty=1,
+			rate=100,
+			do_not_save=True,
+		)
+		po.conversion_rate = 80.0
+		po.price_list_currency = "USD"
+		po.plc_conversion_rate = 80.0
+		po.save()
+		po.submit()
+
+		pr = make_payment_request(
+			dt="Purchase Order",
+			dn=po.name,
+			recipient_id="supplier@example.com",
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+		)
+
+		self.assertEqual(pr.status, "Initiated")
+		self.assertEqual(pr.grand_total, 100)
+		self.assertEqual(pr.outstanding_amount, po.base_grand_total)
+
+		pe = pr.create_payment_entry(submit=False)
+		pe.submit()
+
+		pr.load_from_db()
+		self.assertEqual(pr.status, "Paid")
+		self.assertEqual(pr.outstanding_amount, 0)
+
+		pe.cancel()
+
+		pr.load_from_db()
+		self.assertEqual(pr.status, "Initiated")
+		self.assertEqual(pr.outstanding_amount, po.base_grand_total)
+
+	def test_payment_cancel_process_multi_currency_sales_order(self):
+		frappe.db.set_single_value(
+			"Accounts Settings", "allow_multi_currency_invoices_against_single_party_account", 1
+		)
+
+		so = make_sales_order(currency="USD", qty=1, rate=100, do_not_save=True)
+		so.conversion_rate = 80.0
+		so.save()
+		so.submit()
+
+		pr = make_payment_request(
+			dt="Sales Order",
+			dn=so.name,
+			recipient_id="customer@example.com",
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+		)
+
+		self.assertEqual(pr.status, "Requested")
+		self.assertEqual(pr.grand_total, 100)
+		self.assertEqual(pr.outstanding_amount, so.base_grand_total)
+
+		pe = pr.create_payment_entry(submit=False)
+		pe.submit()
+
+		pr.load_from_db()
+		self.assertEqual(pr.status, "Paid")
+		self.assertEqual(pr.outstanding_amount, 0)
+
+		pe.cancel()
+
+		pr.load_from_db()
+		self.assertEqual(pr.status, "Requested")
+		self.assertEqual(pr.outstanding_amount, so.base_grand_total)
+
+	def test_requested_amount_currency_based_precision(self):
+		from unittest.mock import patch
+
+		import frappe.model.meta as meta_module
+
+		import erpnext.accounts.doctype.payment_request.payment_request as pr_module
+
+		with (
+			patch.object(meta_module, "get_currency_precision", return_value=None),
+			patch.object(
+				frappe,
+				"get_system_settings",
+				side_effect=lambda k: (
+					1
+					if k == "use_number_format_from_currency"
+					else frappe.db.get_single_value("System Settings", k)
+				),
+			),
+			patch.object(pr_module, "get_company_currency", return_value="JPY"),
+			patch.object(
+				frappe,
+				"get_value",
+				side_effect=lambda dt, dn, fields=None, as_dict=False, **kw: (
+					{
+						"rounded_total": 100,
+						"grand_total": 100,
+						"base_rounded_total": 15001,
+						"base_grand_total": 15001,
+					}
+					if dt == "Purchase Order"
+					else frappe.db.get_value(dt, dn, fields, as_dict=as_dict, **kw)
+				),
+			),
+		):
+			# Dictionary representation as used in update_payment_requests_as_per_pe_references
+			doc = frappe._dict(
+				currency="USD",
+				party_account_currency="JPY",
+				company="_Test Company",
+				reference_doctype="Purchase Order",
+				reference_name="DUMMY-PO",
+				grand_total=20,
+			)
+
+			# 20 / 100 * 15001 = 3000.20, which in JPY (0 decimal places) must round to 3000.0
+			amount = pr_module.get_requested_amount_in_party_account_currency(doc)
+			self.assertEqual(amount, 3000.0)
+
 	def test_partial_paid_invoice_with_payment_request(self):
 		si = create_sales_invoice(currency="INR", qty=1, rate=5000)
 		si.save()
@@ -885,6 +1135,85 @@ class TestPaymentRequest(ERPNextTestSuite):
 
 		self.assertEqual(pr.grand_total, pi.outstanding_amount)
 
+	@change_settings("Accounts Settings", {"unlink_payment_on_cancellation_of_invoice": 1})
+	def test_unlink_advance_request_reverses_separate_account(self):
+		company = frappe.get_doc("Company", "_Test Company")
+		company.book_advance_payments_in_separate_party_account = 1
+		company.set_default_account(
+			ADVANCE_RECEIVED,
+			create_account(
+				parent_account="Current Liabilities - _TC",
+				account_name="Customer Advance Request",
+				company=company.name,
+				account_type="Receivable",
+			),
+		)
+		company.set_default_account(
+			ADVANCE_PAID,
+			create_account(
+				parent_account="Current Assets - _TC",
+				account_name="Supplier Advance Request",
+				company=company.name,
+				account_type="Payable",
+			),
+		)
+		company.save()
+
+		for order_type, qty, cancel_invoice in product(
+			("Sales Order", "Purchase Order"), (1, 2), (False, True)
+		):
+			with self.subTest(order_type=order_type, qty=qty, cancel_invoice=cancel_invoice):
+				order = (make_sales_order if order_type == "Sales Order" else create_purchase_order)(
+					qty=2, rate=50
+				)
+				request = make_payment_request(
+					dt=order.doctype, dn=order.name, submit_doc=True, return_doc=True, mute_email=True
+				)
+				payment = request.create_payment_entry()
+				invoice = (
+					make_sales_invoice if order_type == "Sales Order" else make_purchase_invoice_from_order
+				)(order.name)
+				invoice.items[0].qty = qty
+				invoice.allocate_advances_automatically = 1
+				invoice.insert().submit()
+
+				if cancel_invoice:
+					invoice.cancel()
+				else:
+					frappe.get_doc(
+						{
+							"doctype": "Unreconcile Payment",
+							"company": company.name,
+							"voucher_type": payment.doctype,
+							"voucher_no": payment.name,
+							"allocations": [
+								{"reference_doctype": invoice.doctype, "reference_name": invoice.name}
+							],
+						}
+					).insert().submit()
+					self.assertEqual(invoice.reload().outstanding_amount, qty * 50)
+
+				self.assertEqual((request.reload().status, request.outstanding_amount), ("Paid", 0))
+				self.assertEqual(payment.reload().total_allocated_amount, 100)
+				self.assertEqual(payment.unallocated_amount, 0)
+				party_account = invoice.debit_to if order_type == "Sales Order" else invoice.credit_to
+				for ledger in ("GL Entry", "Payment Ledger Entry"):
+					table = frappe.qb.DocType(ledger)
+					amount = table.debit - table.credit if ledger == "GL Entry" else table.amount
+					balance = (
+						frappe.qb.from_(table)
+						.select(Sum(amount))
+						.where(table.voucher_type == payment.doctype)
+						.where(table.voucher_no == payment.name)
+						.where(table.account == party_account)
+					).run()[0][0]
+					self.assertEqual(balance, 0, ledger)
+
+				if not cancel_invoice:
+					invoice.cancel()
+				payment.cancel()
+				self.assertEqual(request.reload().outstanding_amount, 100)
+
 	def test_payment_request_grand_total_from_selected_schedules(self):
 		po = create_purchase_order(do_not_save=1, currency="INR", qty=1, rate=100)
 		po.payment_schedule = []
@@ -921,6 +1250,49 @@ class TestPaymentRequest(ERPNextTestSuite):
 
 		self.assertEqual(pr.grand_total, 70)
 		self.assertEqual(len(pr.payment_reference), 2)
+
+	def make_po_with_schedule(self):
+		po = create_purchase_order(do_not_save=1, currency="INR", qty=1, rate=100)
+		po.payment_schedule = []
+		po.append("payment_schedule", {"due_date": nowdate(), "payment_amount": 30})
+		po.append("payment_schedule", {"due_date": add_days(nowdate(), 1), "payment_amount": 70})
+		po.save()
+		po.submit()
+		return po
+
+	def request_for_schedules(self, po, schedules):
+		return make_payment_request(
+			dt="Purchase Order",
+			dn=po.name,
+			mute_email=1,
+			return_doc=True,
+			schedules=json.dumps(schedules),
+		)
+
+	def test_schedule_amounts_are_taken_from_the_reference(self):
+		po = self.make_po_with_schedule()
+		row = po.payment_schedule[0]
+
+		pr = self.request_for_schedules(
+			po, [{"name": row.name, "payment_amount": 250000}, {"name": row.name, "payment_amount": 250000}]
+		)
+
+		self.assertEqual(pr.grand_total, 30)
+		self.assertEqual(
+			[(ref.payment_schedule, ref.amount) for ref in pr.payment_reference], [(row.name, 30)]
+		)
+
+	def test_schedule_of_another_reference_is_rejected(self):
+		po = self.make_po_with_schedule()
+		other_po = self.make_po_with_schedule()
+
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"does not belong to",
+			self.request_for_schedules,
+			po,
+			[{"name": other_po.payment_schedule[0].name, "payment_amount": 30}],
+		)
 
 	def test_draft_pr_reuse_merges_payment_references(self):
 		from frappe.utils import add_days, nowdate
@@ -1063,6 +1435,28 @@ class TestPaymentRequest(ERPNextTestSuite):
 		with self.set_user(accounts_user):
 			self.assertRaises(frappe.PermissionError, pr.insert)
 
+	def test_submit_doc_needs_submit_permission(self):
+		def args():
+			return {
+				"dt": "Sales Order",
+				"dn": make_sales_order(currency="USD").name,
+				"payment_gateway": "_Test Gateway Other",
+				"payment_account": "_Test Bank USD - _TC",
+				"submit_doc": 1,
+				"return_doc": 1,
+			}
+
+		accounts_user = create_user("test_pr_accounts_user@example.com", "Accounts User", "Sales User")
+		with self.set_user(accounts_user.name):
+			self.assertRaises(frappe.PermissionError, make_payment_request, **args())
+
+		accounts_manager = create_user(
+			"test_pr_accounts_manager@example.com", "Accounts Manager", "Sales User"
+		)
+		with self.set_user(accounts_manager.name):
+			pr = make_payment_request(**args())
+		self.assertEqual(pr.docstatus, 1)
+
 	def test_payment_request_reference_doctype_must_be_allowed(self):
 		todo = frappe.get_doc({"doctype": "ToDo", "description": "_Test Payment Request Reference"}).insert()
 
@@ -1125,7 +1519,8 @@ class TestPaymentRequest(ERPNextTestSuite):
 			dn=so.name,
 			recipient_id="customer@example.com",
 			mute_email=1,
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 			submit_doc=1,
 			return_doc=1,
 		)
@@ -1136,6 +1531,550 @@ class TestPaymentRequest(ERPNextTestSuite):
 		self.send_email.assert_called_once()
 		self.assertEqual(pr.email_to, "customer@example.com")
 
+	def test_portal_customer_pays_own_order_with_document_values(self):
+		from frappe.handler import execute_cmd
+		from frappe.utils import set_request
+
+		so = make_sales_order()
+		user = make_portal_user("_test_portal_payer@example.com", so.customer)
+		cmd = "erpnext.accounts.doctype.payment_request.payment_request.make_payment_request"
+		portal_form = {
+			"dn": so.name,
+			"dt": "Sales Order",
+			"submit_doc": "1",
+			"order_type": "Shopping Cart",
+			"grand_total": 1,
+			"recipient_id": "attacker@example.com",
+			"party": "_Test Customer 1",
+			"payment_gateway": "_Test Gateway",
+			"payment_account": "_Test Bank USD - _TC",
+		}
+
+		self.addCleanup(setattr, frappe.local, "request", None)
+		self.addCleanup(setattr, frappe.local, "response", frappe._dict())
+		with as_user(user):
+			set_request(method="GET", path=f"/api/method/{cmd}")
+			frappe.local.form_dict = frappe._dict(portal_form)
+			self.assertRaises(frappe.PermissionError, execute_cmd, cmd)
+
+			set_request(method="POST", path=f"/api/method/{cmd}")
+			frappe.local.form_dict = frappe._dict(portal_form)
+			execute_cmd(cmd)
+
+		self.assertEqual(frappe.local.response.get("type"), "redirect")
+		self.assertEqual(frappe.local.response.get("location"), PAYMENT_URL)
+		pr = frappe.get_doc("Payment Request", {"reference_name": so.name})
+		self.assertEqual(pr.docstatus, 1)
+		self.assertEqual(pr.grand_total, so.grand_total)
+		self.assertEqual(pr.email_to, frappe.utils.get_email_address(so.owner))
+		self.assertEqual(pr.party, so.customer)
+		self.assertTrue(pr.make_sales_invoice)
+		self.assertEqual(
+			(pr.payment_gateway, pr.payment_account),
+			frappe.db.get_value(
+				"Payment Gateway Account",
+				{"parenttype": "Payment Gateway", "company": so.company, "is_default": 1},
+				["parent", "payment_account"],
+			),
+		)
+
+	def test_request_uses_the_company_default_account(self):
+		for pr in (
+			make_payment_request(dt="Sales Order", dn=make_sales_order().name, return_doc=1),
+			make_payment_request(dt="Purchase Order", dn=create_purchase_order().name, return_doc=1),
+		):
+			self.assertEqual((pr.payment_gateway, pr.payment_account), ("_Test Gateway", "_Test Bank - _TC"))
+
+	def test_outward_request_only_pays_from_the_gateway_account(self):
+		frappe.db.set_value(
+			"Payment Gateway Account",
+			{"parent": "_Test Gateway", "is_default": 1},
+			"payment_account",
+			"_Test Cash - _TC",
+		)
+		pr = make_payment_request(
+			dt="Purchase Order", dn=create_purchase_order().name, submit_doc=1, return_doc=1
+		)
+
+		self.assertEqual(pr.status, "Initiated")
+		self.assertEqual((pr.payment_gateway, pr.payment_account), ("_Test Gateway", "_Test Cash - _TC"))
+		self.assertFalse(pr.payment_url)
+		self.get_payment_url.assert_not_called()
+		self.send_email.assert_not_called()
+		self.assertEqual(pr.create_payment_entry(submit=False).paid_from, "_Test Cash - _TC")
+
+		# the account can change while hidden fields still hold the old one
+		frappe.db.set_value(
+			"Payment Gateway Account",
+			{"parent": "_Test Gateway", "is_default": 1},
+			"payment_account",
+			"_Test Bank - _TC",
+		)
+		pr.validate_payment_account()
+
+	def test_request_without_payments_app_fields(self):
+		pr = make_payment_request(dt="Sales Order", dn=make_sales_order().name, return_doc=1)
+		pr.save()
+
+		# these are custom fields of the payments app
+		for fieldname in (
+			"payment_gateway",
+			"payment_account",
+			"payment_channel",
+			"payment_url",
+			"phone_number",
+		):
+			pr.__dict__.pop(fieldname)
+
+		pr.validate()
+		pr.before_submit()
+		self.send_email.assert_not_called()
+		self.assertTrue(pr.get_message())
+
+		with patch(
+			"erpnext.accounts.doctype.payment_request.payment_request.get_payment_entry"
+		) as get_payment_entry:
+			get_payment_entry.return_value.references = [MagicMock()]
+			pr.create_payment_entry(submit=False)
+
+		self.assertIsNone(get_payment_entry.call_args.kwargs["bank_account"])
+
+	def test_gateway_account_creation_keeps_one_default_per_company(self):
+		def default_gateways():
+			return frappe.get_all(
+				"Payment Gateway Account",
+				filters={"parenttype": "Payment Gateway", "company": "_Test Company", "is_default": 1},
+				pluck="parent",
+			)
+
+		# already has an account in this currency, so nothing changes
+		create_payment_gateway_account("_Test Gateway", company="_Test Company")
+		self.assertEqual(default_gateways(), ["_Test Gateway"])
+
+		# a new account takes over as the default
+		create_payment_gateway_account("_Test Gateway Other", company="_Test Company")
+		self.assertEqual(default_gateways(), ["_Test Gateway Other"])
+
+	def test_payment_account_query_needs_gateway_read_permission(self):
+		def accounts():
+			filters = {"payment_gateway": "_Test Gateway", "company": "_Test Company"}
+			return sorted(row[0] for row in get_payment_account("Account", "", "name", 0, 20, filters))
+
+		manager = create_user("test_pga_accounts_manager@example.com", "Accounts Manager")
+		with self.set_user(manager.name):
+			self.assertEqual(accounts(), ["_Test Bank - _TC", "_Test Bank USD - _TC"])
+
+		accounts_user = create_user("test_pga_accounts_user@example.com", "Accounts User")
+		with self.set_user(accounts_user.name):
+			self.assertRaises(frappe.PermissionError, accounts)
+
+	def test_portal_payment_leaves_staff_draft_untouched(self):
+		so = make_sales_order()
+		staff_draft = make_payment_request(dt="Sales Order", dn=so.name, return_doc=1)
+		staff_draft.grand_total = 1
+		staff_draft.save()
+		user = make_portal_user("_test_portal_payer@example.com", so.customer)
+
+		with as_user(user):
+			paid = make_payment_request(
+				dt="Sales Order", dn=so.name, submit_doc=1, order_type="Shopping Cart"
+			)
+
+		self.assertNotEqual(paid.name, staff_draft.name)
+		self.assertEqual(paid.docstatus, 1)
+		self.assertEqual(paid.grand_total, so.grand_total)
+		self.assertEqual(
+			frappe.db.get_value("Payment Request", staff_draft.name, ["docstatus", "grand_total"]), (0, 1)
+		)
+
+	def test_portal_payment_replaces_own_unpaid_payment_request(self):
+		so = make_sales_order()
+		user = make_portal_user("_test_portal_payer@example.com", so.customer)
+
+		with as_user(user):
+			first = make_payment_request(
+				dt="Sales Order", dn=so.name, submit_doc=1, order_type="Shopping Cart"
+			)
+			second = make_payment_request(
+				dt="Sales Order", dn=so.name, submit_doc=1, order_type="Shopping Cart"
+			)
+
+		self.assertEqual(frappe.db.get_value("Payment Request", first.name, "docstatus"), 2)
+		self.assertEqual(second.docstatus, 1)
+		self.assertEqual(second.grand_total, so.grand_total)
+
+	def test_portal_payment_does_not_invoice_an_invoice_or_billed_order(self):
+		from erpnext.selling.doctype.sales_order.mapper import make_sales_invoice
+
+		billed_order = make_sales_order()
+		make_sales_invoice(billed_order.name).insert().submit()
+		invoice = create_sales_invoice()
+		user = make_portal_user("_test_portal_payer@example.com", invoice.customer)
+
+		with as_user(user):
+			for doctype, docname in (("Sales Order", billed_order.name), ("Sales Invoice", invoice.name)):
+				make_payment_request(dt=doctype, dn=docname, submit_doc=1, order_type="Shopping Cart")
+
+		for docname in (billed_order.name, invoice.name):
+			self.assertFalse(
+				frappe.db.get_value("Payment Request", {"reference_name": docname}, "make_sales_invoice")
+			)
+
+		pr = frappe.get_doc("Payment Request", {"reference_name": invoice.name})
+		pr.set_as_paid()
+		self.assertEqual(frappe.db.get_value("Payment Request", pr.name, "status"), "Paid")
+
+	def test_portal_payment_refused_outside_own_submitted_orders(self):
+		own_order = make_sales_order()
+		user = make_portal_user("_test_portal_payer@example.com", own_order.customer)
+		cancelled_order = make_sales_order()
+		cancelled_order.cancel()
+		refused = {
+			"another customer's order": (user, "Sales Order", make_sales_order(customer="_Test Customer 1")),
+			"draft order": (user, "Sales Order", make_sales_order(do_not_submit=True)),
+			"cancelled order": (user, "Sales Order", cancelled_order),
+			"doctype the portal cannot pay": (user, "Purchase Order", create_purchase_order()),
+			"user without a customer": (
+				make_fenced_user("_test_no_rights@example.com", []),
+				"Sales Order",
+				own_order,
+			),
+			"guest": ("Guest", "Sales Order", own_order),
+		}
+
+		for case, (payer, doctype, doc) in refused.items():
+			with self.subTest(case), as_user(payer):
+				self.assertRaises(
+					frappe.PermissionError,
+					make_payment_request,
+					dt=doctype,
+					dn=doc.name,
+					submit_doc=1,
+					order_type="Shopping Cart",
+				)
+
+	def test_desk_payment_request_still_needs_desk_permissions(self):
+		so = make_sales_order()
+		accounts_user = make_fenced_user("_test_pr_accounts_user@example.com", ["Accounts User"])
+		sales_user = make_fenced_user("_test_pr_sales_user@example.com", ["Sales User"])
+
+		with as_user(accounts_user):
+			pr = make_payment_request(dt="Sales Order", dn=so.name, return_doc=1)
+		self.assertEqual(pr.reference_name, so.name)
+
+		with as_user(sales_user):
+			self.assertRaises(frappe.PermissionError, make_payment_request, dt="Sales Order", dn=so.name)
+
+	def test_print_format_list_follows_print_format_permissions(self):
+		print_format = frappe.get_doc(
+			{
+				"doctype": "Print Format",
+				"name": "_Test Payment Request Print Format",
+				"doc_type": "Sales Invoice",
+				"standard": "No",
+				"custom_format": 1,
+				"print_format_type": "Jinja",
+				"html": "<p>{{ doc.name }}</p>",
+			}
+		).insert()
+		# Accounts User has no Print Format role of its own, only select through Desk User
+		accounts_user = make_fenced_user("_test_pr_accounts_user@example.com", ["Accounts User"])
+		portal_user = make_portal_user("_test_portal_payer@example.com", "_Test Customer")
+
+		with as_user(accounts_user):
+			print_formats = get_print_format_list("Sales Invoice")["print_format"]
+		self.assertEqual(print_formats[0], "Standard")
+		self.assertIn(print_format.name, print_formats)
+
+		for user in (portal_user, "Guest"):
+			with self.subTest(user=user), as_user(user):
+				self.assertRaises(frappe.PermissionError, get_print_format_list, "Sales Invoice")
+
+	def test_schedule_payment_request_counts_existing_payment_requests(self):
+		si = create_sales_invoice(qty=1, rate=1000)
+		make_payment_request(dt="Sales Invoice", dn=si.name, mute_email=1, submit_doc=1, return_doc=1)
+
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"Total Payment Request amount cannot be greater than",
+			make_payment_request,
+			dt="Sales Invoice",
+			dn=si.name,
+			mute_email=1,
+			submit_doc=1,
+			schedules=get_payment_schedules_json(si),
+		)
+
+	def test_schedule_payment_request_counts_credit_note(self):
+		si = create_sales_invoice(qty=1, rate=1000)
+		credit_note = create_sales_invoice(
+			qty=-1, rate=400, is_return=1, return_against=si.name, do_not_save=1
+		)
+		credit_note.update_outstanding_for_self = 0
+		credit_note.submit()
+
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"Total Payment Request amount cannot be greater than",
+			make_payment_request,
+			dt="Sales Invoice",
+			dn=si.name,
+			mute_email=1,
+			submit_doc=1,
+			schedules=get_payment_schedules_json(si),
+		)
+
+	def test_gateway_payment_authorization_books_payment(self):
+		si = create_sales_invoice(qty=1, rate=1000)
+		pr = make_payment_request(
+			dt="Sales Invoice",
+			dn=si.name,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
+		)
+
+		pr.run_method("on_payment_authorized", "Pending")
+		pr.reload()
+		self.assertEqual(pr.status, "Requested")
+
+		pr.run_method("on_payment_authorized", "Completed")
+		pr.reload()
+		self.assertEqual(pr.status, "Paid")
+		self.assertEqual(pr.outstanding_amount, 0)
+		self.assertEqual(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"), 0)
+
+	def test_gateway_payment_authorization_as_guest_books_payment(self):
+		si = create_sales_invoice(qty=1, rate=1000)
+		pr = make_payment_request(
+			dt="Sales Invoice",
+			dn=si.name,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
+		)
+
+		so = make_sales_order(qty=1, rate=1000)
+		order_pr = make_payment_request(
+			dt="Sales Order",
+			dn=so.name,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+			make_sales_invoice=1,
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
+		)
+
+		with self.set_user("Guest"):
+			for name in (pr.name, order_pr.name):
+				frappe.get_doc("Payment Request", name).run_method("on_payment_authorized", "Completed")
+				self.assertEqual(frappe.session.user, "Guest")
+
+		self.assertEqual(frappe.db.get_value("Payment Request", pr.name, "status"), "Paid")
+		self.assertEqual(frappe.db.get_value("Sales Invoice", si.name, "outstanding_amount"), 0)
+		self.assertEqual(frappe.db.get_value("Payment Request", order_pr.name, "status"), "Paid")
+		self.assertTrue(frappe.db.exists("Sales Invoice Item", {"sales_order": so.name, "docstatus": 1}))
+
+	def test_repeated_gateway_payment_authorization_is_ignored(self):
+		si = create_sales_invoice(qty=1, rate=1000)
+		pr = make_payment_request(
+			dt="Sales Invoice",
+			dn=si.name,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
+		)
+
+		pr.run_method("on_payment_authorized", "Completed")
+		pr.reload()
+		pr.run_method("on_payment_authorized", "Completed")
+
+		self.assertEqual(
+			frappe.db.count("Payment Entry Reference", {"payment_request": pr.name, "docstatus": 1}),
+			1,
+		)
+
+	def test_make_payment_request_checks_submit_and_cancel_permission(self):
+		si = create_sales_invoice(qty=1, rate=1000)
+		so = make_sales_order(qty=1, rate=1000)
+		existing_pr = make_payment_request(
+			dt="Sales Order", dn=so.name, mute_email=1, submit_doc=1, return_doc=1
+		)
+
+		with self.set_user(get_accounts_user()):
+			self.assertRaises(
+				frappe.PermissionError,
+				make_payment_request,
+				dt="Sales Invoice",
+				dn=si.name,
+				mute_email=1,
+				submit_doc=1,
+			)
+			self.assertRaises(
+				frappe.PermissionError,
+				make_payment_request,
+				dt="Sales Order",
+				dn=so.name,
+				submit_doc=1,
+				order_type="Shopping Cart",
+			)
+
+		self.assertEqual(frappe.db.get_value("Payment Request", existing_pr.name, "status"), "Requested")
+
+	def test_loyalty_points_in_payment_request(self):
+		customer = frappe.db.get_value("Customer", {"customer_name": "Test Loyalty Customer"})
+		frappe.db.set_value("Customer", customer, "loyalty_program", "Test Single Loyalty")
+		create_sales_invoice(customer=customer, qty=1, rate=10000)
+		points = cint(
+			get_loyalty_details(customer, "Test Single Loyalty", company="_Test Company").get(
+				"loyalty_points"
+			)
+		)
+		rate = points + 1000
+
+		normal_order = make_sales_order(customer=customer, qty=1, rate=rate)
+		first_cart_order = make_shopping_cart_order(customer, rate)
+		second_cart_order = make_shopping_cart_order(customer, rate)
+		order_without_program = make_shopping_cart_order("_Test Customer", rate)
+
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"only for Shopping Cart orders",
+			make_payment_request,
+			dt="Sales Order",
+			dn=normal_order.name,
+			loyalty_points=10,
+			mute_email=1,
+		)
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"is not enrolled in a Loyalty Program",
+			make_payment_request,
+			dt="Sales Order",
+			dn=order_without_program.name,
+			loyalty_points=10,
+			mute_email=1,
+		)
+		with self.set_user(get_accounts_user()):
+			self.assertRaises(
+				frappe.PermissionError,
+				make_payment_request,
+				dt="Sales Order",
+				dn=first_cart_order.name,
+				loyalty_points=10,
+				mute_email=1,
+			)
+
+		pr = make_payment_request(
+			dt="Sales Order",
+			dn=first_cart_order.name,
+			loyalty_points=points,
+			mute_email=1,
+			submit_doc=1,
+			return_doc=1,
+		)
+		self.assertEqual(pr.grand_total, 1000)
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"Only 0 Loyalty Points",
+			make_payment_request,
+			dt="Sales Order",
+			dn=second_cart_order.name,
+			loyalty_points=1,
+			mute_email=1,
+		)
+
+	def test_payment_request_party_follows_reference(self):
+		si = create_sales_invoice(qty=1, rate=1000)
+		pr = make_payment_request(
+			dt="Sales Invoice",
+			dn=si.name,
+			party_type="Customer",
+			party="_Test Customer 1",
+			party_name="_Test Customer 1",
+			make_sales_invoice=1,
+			mute_email=1,
+			return_doc=1,
+		)
+
+		self.assertEqual(pr.party, si.customer)
+		self.assertEqual(pr.party_name, si.customer_name)
+		self.assertFalse(pr.make_sales_invoice)
+
+		pr.party = "_Test Customer 1"
+		self.assertRaisesRegex(frappe.ValidationError, "is not the Customer of", pr.save)
+
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			"is not valid for Sales Invoice",
+			make_payment_request,
+			dt="Sales Invoice",
+			dn=create_sales_invoice(qty=1, rate=1000).name,
+			party_type="Supplier",
+			mute_email=1,
+			submit_doc=1,
+		)
+
+	def test_payment_request_emails_reference_owner(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		with test_user(roles=["Accounts User"], generated_id=True) as user:
+			si = create_sales_invoice(qty=1, rate=1000)
+			si.db_set("owner", user.name)
+			pr = make_payment_request(dt="Sales Invoice", dn=si.name, mute_email=1, return_doc=1)
+
+			self.assertEqual(pr.email_to, user.email)
+
+
+def make_shopping_cart_order(customer, rate=1000):
+	so = make_sales_order(customer=customer, qty=1, rate=rate, do_not_save=True)
+	so.order_type = "Shopping Cart"
+	so.save()
+	so.submit()
+	return so
+
+
+def get_accounts_user():
+	accounts_user = "accounts-user@example.com"
+	if not frappe.db.exists("User", accounts_user):
+		user = frappe.new_doc("User")
+		user.email = accounts_user
+		user.first_name = "Accounts"
+		user.send_welcome_email = 0
+		user.add_roles("Accounts User")
+
+	return accounts_user
+
+
+def make_portal_user(email, customer):
+	user = make_fenced_user(email, ["Customer"])
+	customer_doc = frappe.get_doc("Customer", customer)
+	customer_doc.append("portal_users", {"user": user})
+	customer_doc.save()
+	return user
+
+
+def get_payment_schedules_json(doc):
+	return json.dumps(
+		[
+			{
+				"name": row.name,
+				"payment_term": row.payment_term,
+				"due_date": str(row.due_date),
+				"payment_amount": row.payment_amount,
+				"description": row.description,
+			}
+			for row in doc.payment_schedule
+		]
+	)
+
 
 class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 	"""Tests for PaymentController v2 gateway integration."""
@@ -1145,13 +2084,6 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 		for payment_gateway in payment_gateways:
 			if not frappe.db.get_value("Payment Gateway", payment_gateway["gateway"], "name"):
 				frappe.get_doc(payment_gateway).insert(ignore_permissions=True)
-		for method in payment_method:
-			if not frappe.db.get_value(
-				"Payment Gateway Account",
-				{"payment_gateway": method["payment_gateway"], "currency": method["currency"]},
-				"name",
-			):
-				frappe.get_doc(method).insert(ignore_permissions=True)
 
 	def _mock_payments_modules(self, is_v2_gateway_return_value):
 		"""Helper to mock both payments and payments.utils modules.
@@ -1290,9 +2222,13 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 			test_address.insert(ignore_permissions=True)
 			address_name = test_address.name
 
-		# Link contact and address to customer
-		customer.customer_primary_contact = contact_name
-		customer.customer_primary_address = address_name
+		# Link contact and address to customer; a reused contact may not be linked yet
+		for doctype, name in (("Contact", contact_name), ("Address", address_name)):
+			linked_doc = frappe.get_doc(doctype, name)
+			if not linked_doc.has_link("Customer", customer.name):
+				linked_doc.append("links", {"link_doctype": "Customer", "link_name": customer.name})
+				linked_doc.save(ignore_permissions=True)
+			customer.set(f"customer_primary_{doctype.lower()}", linked_doc.name)
 		customer.save(ignore_permissions=True)
 
 		pr = frappe.new_doc("Payment Request")
@@ -1363,7 +2299,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 							dt="Sales Order",
 							dn=so.name,
 							recipient_id="test@example.com",
-							payment_gateway_account="_Test Gateway - INR - _TC",
+							payment_gateway="_Test Gateway",
+							payment_account="_Test Bank - _TC",
 							mute_email=True,
 							submit_doc=True,
 							return_doc=True,
@@ -1402,7 +2339,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 									dt="Sales Order",
 									dn=so.name,
 									recipient_id="test@example.com",
-									payment_gateway_account="_Test Gateway - INR - _TC",
+									payment_gateway="_Test Gateway",
+									payment_account="_Test Bank - _TC",
 									mute_email=True,
 									submit_doc=True,
 									return_doc=True,
@@ -1437,7 +2375,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 			dt="Sales Order",
 			dn=so.name,
 			recipient_id="test@example.com",
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 			mute_email=True,
 			submit_doc=False,
 			return_doc=True,
@@ -1471,7 +2410,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 			dt="Sales Order",
 			dn=so.name,
 			recipient_id="test@example.com",
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 			mute_email=True,
 			submit_doc=False,
 			return_doc=True,
@@ -1502,7 +2442,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 			dt="Sales Order",
 			dn=so.name,
 			recipient_id="test@example.com",
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 			mute_email=True,
 			submit_doc=False,
 			return_doc=True,
@@ -1537,7 +2478,7 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 				{
 					"doctype": "Supplier",
 					"supplier_name": supplier_name,
-					"supplier_group": "All Supplier Groups",
+					"supplier_group": "Services",
 				}
 			).insert(ignore_permissions=True)
 
@@ -1685,7 +2626,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 							dt="Sales Order",
 							dn=so.name,
 							recipient_id="test@example.com",
-							payment_gateway_account="_Test Gateway - INR - _TC",
+							payment_gateway="_Test Gateway",
+							payment_account="_Test Bank - _TC",
 							mute_email=False,  # Email should be sent
 							submit_doc=True,
 							return_doc=True,
@@ -1715,7 +2657,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 							dt="Sales Order",
 							dn=so.name,
 							recipient_id="test@example.com",
-							payment_gateway_account="_Test Gateway - INR - _TC",
+							payment_gateway="_Test Gateway",
+							payment_account="_Test Bank - _TC",
 							mute_email=False,
 							submit_doc=False,
 							return_doc=True,
@@ -1750,7 +2693,6 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 					)
 					# Clear the payment gateway
 					pr.payment_gateway = None
-					pr.payment_gateway_account = None
 					pr.submit()
 
 					# Neither v1 nor v2 flow should be called
@@ -1803,7 +2745,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 						dt="Sales Order",
 						dn=so.name,
 						recipient_id="test@example.com",
-						payment_gateway_account="_Test Gateway - INR - _TC",
+						payment_gateway="_Test Gateway",
+						payment_account="_Test Bank - _TC",
 						mute_email=False,  # Field says don't mute
 						submit_doc=False,
 						return_doc=True,
@@ -1987,7 +2930,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 			dt="Sales Order",
 			dn=so.name,
 			recipient_id="test@example.com",
-			payment_gateway_account="_Test Gateway - USD - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank USD - _TC",
 			mute_email=True,
 			submit_doc=False,
 			return_doc=True,
@@ -2050,7 +2994,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 			dt="Sales Order",
 			dn=so.name,
 			recipient_id="test@example.com",
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 			mute_email=True,
 			submit_doc=False,
 			return_doc=True,
@@ -2082,7 +3027,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 			dt="Sales Order",
 			dn=so.name,
 			recipient_id="test@example.com",
-			payment_gateway_account="_Test Gateway - INR - _TC",
+			payment_gateway="_Test Gateway",
+			payment_account="_Test Bank - _TC",
 			mute_email=True,
 			submit_doc=False,
 			return_doc=True,
@@ -2115,7 +3061,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 		make_plans()
 
 		subscription_plan = frappe.get_doc("Subscription Plan", "_Test Plan Name")
-		subscription_plan.payment_gateway = "_Test Gateway - INR - _TC"
+		subscription_plan.payment_gateway = "_Test Gateway"
+		subscription_plan.payment_account = "_Test Bank - _TC"
 		subscription_plan.save()
 
 		subscription = create_subscription(
@@ -2166,7 +3113,8 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 		make_plans()
 
 		subscription_plan = frappe.get_doc("Subscription Plan", "_Test Plan Name")
-		subscription_plan.payment_gateway = "_Test Gateway - INR - _TC"
+		subscription_plan.payment_gateway = "_Test Gateway"
+		subscription_plan.payment_account = "_Test Bank - _TC"
 		subscription_plan.save()
 
 		subscription = create_subscription(
@@ -2247,3 +3195,30 @@ class TestPaymentRequestV2Gateway(ERPNextTestSuite):
 
 		with self.set_user(accounts_user):
 			self.assertEqual(get_subscription_details("Sales Invoice", si.name), [])
+
+	def test_get_payment_url_falls_back_to_the_session_users_email(self):
+		from frappe.core.doctype.user.test_user import test_user
+
+		so = make_sales_order(currency="INR")
+		pr = make_payment_request(
+			dt="Sales Order",
+			dn=so.name,
+			recipient_id="test@example.com",
+			payment_gateway_account="_Test Gateway - INR - _TC",
+			mute_email=True,
+			submit_doc=False,
+			return_doc=True,
+		)
+		pr.email_to = None
+
+		with (
+			test_user(roles=["Accounts User"], generated_id=True) as user,
+			patch(
+				"erpnext.accounts.doctype.payment_request.payment_request._get_payment_gateway_controller"
+			) as get_controller,
+			self.set_user(user.name),
+		):
+			pr.get_payment_url()
+
+			payer_email = get_controller.return_value.get_payment_url.call_args.kwargs["payer_email"]
+			self.assertEqual(payer_email, user.email)

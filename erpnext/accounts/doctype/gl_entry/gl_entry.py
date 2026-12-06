@@ -488,9 +488,15 @@ def on_doctype_update():
 		frappe.db.add_index(
 			"GL Entry",
 			["company", "account", "posting_date"],
-			index_name="gle_active_cover",
+			index_name="gle_active_balance",
 			where="is_cancelled = 0",
-			include=["debit", "credit"],
+			include=[
+				"debit",
+				"credit",
+				"debit_in_account_currency",
+				"credit_in_account_currency",
+				"finance_book",
+			],
 		)
 
 
@@ -520,7 +526,9 @@ def rename_temporarily_named_docs(doctype):
 
 			for hook_type in ("on_gle_rename", "on_sle_rename"):
 				for hook in frappe.get_hooks(hook_type):
+					# nosemgrep: frappe-semgrep-rules.rules.security.frappe-codeinjection-eval -- hook paths come from hooks.py
 					frappe.call(hook, newname=newname, oldname=oldname)
 
 		if not frappe.in_test:
+			# nosemgrep: frappe-semgrep-rules.rules.frappe-manual-commit -- background job saves progress or failure status
 			frappe.db.commit()

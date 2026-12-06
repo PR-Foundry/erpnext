@@ -50,6 +50,7 @@ class Workstation(Document):
 			WorkstationWorkingHour,
 		)
 
+		batch_capacity: DF.Float
 		description: DF.Text | None
 		disabled: DF.Check
 		holiday_list: DF.Link | None
@@ -66,6 +67,10 @@ class Workstation(Document):
 		workstation_name: DF.Data
 		workstation_type: DF.Link | None
 	# end: auto-generated types
+
+	def before_insert(self):
+		if self.holiday_list is None:
+			self.holiday_list = get_default_holiday_list()
 
 	def validate(self):
 		self.validate_duplicate_operating_component()
