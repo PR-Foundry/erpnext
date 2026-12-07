@@ -1110,36 +1110,52 @@ class calculate_taxes_and_totals:
 			# PR-Foundry fork patch (framework#394): per-row weights that keep the
 			# discount off exempt rows (deposits). None: no exempt row, upstream as is.
 			self._unmovable_on_pos = None
-			weights = self.discount_row_weights(total_for_discount_amount)
 			net_totals = {}
 			use_unrounded_net = (
 				self.doc.apply_discount_on == "Grand Total"
 				and not frappe.flags.round_row_wise_tax
 				and any(cint(tax.included_in_print_rate) for tax in self.doc.get("taxes"))
+				# framework#403: a mirrored credit note must give back each row's exact
+				# booked share (return_mirror), which upstream's unrounded carry would
+				# move by a cent; it spreads on the rows' rounded nets, as before the sync.
+				and getattr(self, "_mirror", None) is None
 			)
+			# framework#403: weights are planned on the amounts the loop below spreads over.
+			self._discount_on_unrounded = use_unrounded_net
+			weights = self.discount_row_weights(total_for_discount_amount)
 
 			if total_for_discount_amount:
-				# calculate item amount after Discount Amount
-				for item in self._items:
-					weight = 1 if weights is None else weights[id(item)]
-					if not weight:
-						# An exempt row keeps its net untouched; upstream's rounding carry
-						# must not move a cent onto it.
-						item.distributed_discount_amount = 0
-						if not use_unrounded_net:
-							item._unrounded_net_amount = None
-						continue
-					tax_key = (
+
+				def carry_key(item):
+					return (
 						tuple(sorted(self._load_item_tax_rate(item.item_tax_rate).items()))
 						if use_unrounded_net
 						else None
 					)
-					net_total = net_totals.setdefault(tax_key, frappe._dict(unrounded=0, rounded=0))
-					net_amount = (
-						item._unrounded_net_amount
-						if use_unrounded_net and item._unrounded_net_amount is not None
-						else item.net_amount
-					)
+
+				# framework#403: an exempt row keeps its net untouched, but it stays in its
+				# tax group's rounding carry at the net it already holds, counted before any
+				# row is spread, so the group totals what upstream's carry makes it and a
+				# carrying row, never the exempt one, takes the cent, wherever the exempt
+				# row sits in the list.
+				for item in self._items if weights is not None else ():
+					if not weights[id(item)]:
+						net_total = net_totals.setdefault(
+							carry_key(item), frappe._dict(unrounded=0, rounded=0)
+						)
+						net_total.unrounded += self._discount_base(item)
+						net_total.rounded += item.net_amount
+
+				# calculate item amount after Discount Amount
+				for item in self._items:
+					weight = 1 if weights is None else weights[id(item)]
+					if not weight:
+						item.distributed_discount_amount = 0
+						if not use_unrounded_net:
+							item._unrounded_net_amount = None
+						continue
+					net_total = net_totals.setdefault(carry_key(item), frappe._dict(unrounded=0, rounded=0))
+					net_amount = self._discount_base(item)
 					adjusted_net_amount = (
 						net_amount
 						- flt(self.doc.discount_amount) * net_amount * weight / total_for_discount_amount
@@ -1189,6 +1205,18 @@ class calculate_taxes_and_totals:
 		else:
 			self.doc.base_discount_amount = 0
 
+	def _discount_base(self, item) -> float:
+		"""The amount upstream's order-discount spread takes row ``item``'s share of.
+
+		Under a Grand Total discount with tax included in the price this is the row's
+		unrounded net (upstream a8c429d6dd), otherwise its net. The fork's weights are
+		planned on the same amounts, or a sub-cent difference between the two bases can
+		move a whole cent onto the wrong row (framework#403).
+		"""
+		if getattr(self, "_discount_on_unrounded", False) and item._unrounded_net_amount is not None:
+			return item._unrounded_net_amount
+		return item.net_amount
+
 	def discount_row_weights(self, total_for_discount_amount):
 		"""Per-row multipliers on upstream's share of an order discount (framework#394, #395).
 
@@ -1230,7 +1258,7 @@ class calculate_taxes_and_totals:
 		rows = []
 		for item in self._items:
 			key, factor = self._tax_treatment(item)
-			rows.append(DiscountRow(key, flt(item.net_amount), id(item) in exempt, factor))
+			rows.append(DiscountRow(key, flt(self._discount_base(item)), id(item) in exempt, factor))
 		plan = plan_discount(
 			rows,
 			flt(self.doc.discount_amount),
@@ -1264,7 +1292,7 @@ class calculate_taxes_and_totals:
 		if not original or not original.has_exempt_row:
 			return None
 		if not flt(original.discount_amount):
-			if self.doc.get("is_consolidated") and self.doc.get("is_pos"):
+			if self.doc.flags.is_consolidated and self.doc.get("is_pos"):
 				# A consolidated POS credit note (POSInvoice.create_return_sales_invoice) is
 				# made against the consolidated invoice, which carries no discount: the merge
 				# folds each POS invoice's discount into its rows. The note's discount is the
@@ -1360,8 +1388,10 @@ class calculate_taxes_and_totals:
 			return {id(item): 0 for item in self._items}
 		return {
 			id(item): (
-				mirror.targets[id(item)] * total_for_discount_amount / (discount * flt(item.net_amount))
-				if flt(item.net_amount)
+				mirror.targets[id(item)]
+				* total_for_discount_amount
+				/ (discount * flt(self._discount_base(item)))
+				if flt(self._discount_base(item))
 				else 0
 			)
 			for item in self._items
@@ -1501,9 +1531,10 @@ class calculate_taxes_and_totals:
 		# A consolidated invoice (POS closing) only sums POS invoices that were checked and
 		# logged at their own submit; its rows keep their discount fields, so checking it
 		# again would log the same Journal Entry twice (second-model review 1).
-		# Only a point-of-sale one: ``is_consolidated`` alone is a field any client can set
-		# (re-review R2).
-		consolidated = doc.get("is_consolidated") and doc.get("is_pos")
+		# Only a point-of-sale one, and only by the server-set flag the POS Invoice Merge Log
+		# and POSInvoice.create_return_sales_invoice raise: the ``is_consolidated`` field is
+		# one any client can set (re-review R2; upstream 2a8c73991c, framework#403).
+		consolidated = doc.flags.is_consolidated and doc.get("is_pos")
 		if doc.doctype not in SELLING_DOCTYPES or doc.get("is_return") or consolidated:
 			return
 		discounted = [
