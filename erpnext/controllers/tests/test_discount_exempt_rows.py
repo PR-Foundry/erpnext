@@ -290,9 +290,22 @@ class ExemptRowsTestCase(IntegrationTestCase):
 		inclusive = [t for t in doc.get("taxes") if t.included_in_print_rate]
 		if not inclusive:
 			return flt(row.amount)
-		rates = json.loads(row.item_tax_rate or "{}")
-		rate = sum(flt(rates.get(t.account_head, t.rate)) for t in inclusive)
-		return flt(row.amount / (1 + rate / 100), row.precision("net_amount"))
+		precision = row.precision("net_amount")
+		# Upstream a8c429d6dd carries the rounding between rows with the same taxes, in
+		# row order, so a row's net is the cumulative rounded net of its group less what
+		# the group's earlier rows already hold (framework#403).
+		carried = {}
+		for item in doc.items:
+			rates = json.loads(item.item_tax_rate or "{}")
+			rate = sum(flt(rates.get(t.account_head, t.rate)) for t in inclusive)
+			unrounded = item.amount / (1 + rate / 100)
+			total = carried.setdefault(tuple(sorted(rates.items())), frappe._dict(unrounded=0, rounded=0))
+			total.unrounded += unrounded
+			net = flt(flt(total.unrounded, precision) - total.rounded, precision)
+			total.rounded += net
+			if item is row:
+				return net
+		return flt(row.amount / (1 + rate / 100), precision)
 
 	def _upstream_and_exempt(self, lines, **values):
 		"""The same order computed with no exempt row, then with the deposit exempt."""
@@ -2007,17 +2020,23 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 		)
 
 	def test_a_tax_included_note_settled_to_no_discount_shows_no_discounted_row(self):
-		"""U2, case 1074 of the sample: tax included in the price, D = 0.04, returned in
-		halves. The first note's back-out leaves its rows nothing to give back, so it
-		settles to no discount; its rows then carry no share either (the next note gives
-		the cent back). Mutation: keep the rows' shares when the settle reaches 0."""
+		"""U2: tax included in the price, D = 0.01, returned in halves. The first note's
+		back-out leaves its rows nothing to give back, so it settles to no discount; its
+		rows then carry no share either (the next note gives the cent back). Mutation: keep
+		the rows' shares when the settle reaches 0.
+
+		framework#403: the sample's case 1074 (D = 0.04) no longer reaches this branch
+		since the erpnext sync of 2026-12-07 took upstream's inclusive-net rounding carry
+		(a8c429d6dd): its first note now gives back exactly half, -0.02
+		(``test_inclusive_halves_give_back_exactly_half``). A cent cannot be split, so
+		D = 0.01 is the case that still settles to nothing."""
 		import random
 
 		fixed = {
 			"mode": MOVE_VAT,
 			"on": "Grand Total",
 			"inclusive": True,
-			"discount": 0.04,
+			"discount": 0.01,
 			"how": "halves",
 			"lines": [(self.product, 6, 10, False), (self.other, 2, 45, False)],
 		}
@@ -2028,7 +2047,7 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 		self.assertEqual(
 			[flt(row.distributed_discount_amount) for row in first.items], [0] * len(first.items)
 		)
-		self.assertEqual(earlier.discount, -0.04)
+		self.assertEqual(earlier.discount, -0.01)
 		for row in original.items:
 			self.assertEqual(flt(earlier.share.get(row.name, 0.0), 2), -flt(row.distributed_discount_amount))
 		# Undiscounted through and through: its rows' nets and totals are those of the same
@@ -2055,6 +2074,29 @@ class TestReturnMirrorProperty(ExemptRowsTestCase):
 			[flt(row.net_amount) for row in first.items], [flt(row.net_amount) for row in plain.items]
 		)
 		self.assertEqual(flt(first.grand_total), flt(plain.grand_total))
+
+	def test_inclusive_halves_give_back_exactly_half(self):
+		"""framework#403: with upstream's inclusive-net rounding carry the original takes
+		exactly its discount off the grand total (164.00 -> 163.96), so a credit note for
+		half of it gives back exactly half, -0.02, and the two notes sum to -D. Mutation:
+		spread a mirrored note on the unrounded nets (its rows then miss their booked
+		shares by a cent)."""
+		import random
+
+		fixed = {
+			"mode": MOVE_VAT,
+			"on": "Grand Total",
+			"inclusive": True,
+			"discount": 0.04,
+			"how": "halves",
+			"lines": [(self.product, 6, 10, False), (self.other, 2, 45, False)],
+		}
+		original, outcome, earlier, _label = self._case(random.Random(0), zero_rated=False, fixed=fixed)
+		self.assertEqual(flt(original.grand_total), flt(sum(row.amount for row in original.items) - 0.04, 2))
+		self.assertEqual([flt(note.discount_amount) for note, _ in outcome], [-0.02, -0.02])
+		self.assertEqual(earlier.discount, -0.04)
+		for row in original.items:
+			self.assertEqual(flt(earlier.share.get(row.name, 0.0), 2), -flt(row.distributed_discount_amount))
 
 	def test_two_thousand_seeded_credit_note_sets(self):
 		import random
@@ -2535,6 +2577,9 @@ class TestTillLogsRoundSix(ExemptRowsTestCase):
 			# leaves a consolidated document's rows as they are)
 			row.amount = row.net_amount = row.base_amount = row.base_net_amount = flt(row.rate * row.qty)
 			row.net_rate = row.base_net_rate = row.rate
+		# the flag the merge log and create_return_sales_invoice raise; upstream 2a8c73991c
+		# no longer trusts the client-settable field (framework#403)
+		credit.flags.is_consolidated = True
 		credit._action = "submit"
 		credit.calculate_taxes_and_totals()
 
