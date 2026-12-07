@@ -825,13 +825,19 @@ def make_payment_request(**args):
 	"""Make payment request"""
 
 	args = frappe._dict(args)
+
+	# PR-Foundry/framework#408: refuse a caller who may not create a Payment Request before
+	# anything is said about its inputs. This check does not depend on dt or dn, so it can run
+	# first; a caller without the right gets the same PermissionError whatever it sent.
+	frappe.has_permission("Payment Request", "create", throw=True)
+
 	if args.dt not in ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST:
 		frappe.throw(_("Payment Requests cannot be created against: {0}").format(frappe.bold(args.dt)))
 
 	if args.dn and not isinstance(args.dn, str):
 		frappe.throw(_("Invalid parameter. 'dn' should be of type str"))
 
-	frappe.has_permission("Payment Request", "create", throw=True)
+	# Needs a dt that is known to be a payable doctype, so it follows the allowlist check.
 	frappe.has_permission(args.dt, "read", args.dn, throw=True)
 
 	ref_doc = args.ref_doc or frappe.get_doc(args.dt, args.dn)
