@@ -444,6 +444,31 @@ class TestTaxPreserved(ExemptRowsTestCase):
 		self.assertEqual(flt(deposit.net_amount), self._undiscounted_net(doc, deposit))
 		self.assertEqual(self._figures(doc), self._figures(upstream))
 
+	def test_inclusive_exempt_rows_match_upstream_across_quantities(self):
+		"""framework#403: under a Grand Total discount with tax included, upstream spreads
+		on the unrounded nets; the weights that keep the discount off the deposit are
+		planned on the same amounts, or a cent lands on the wrong row and a figure drifts
+		from upstream's. Seeded sweep of quantities and discounts against upstream.
+		Mutation: plan the weights on the rounded nets (3 of the 260 cases drift)."""
+		import random
+
+		rng = random.Random(7)
+		taxes = self._tax_rows(inclusive=True)
+		drifted = []
+		for _ in range(260):
+			lines = [
+				(self.product, rng.randint(1, 9)),
+				(self.other, rng.randint(1, 9)),
+				(self.deposit, rng.randint(1, 6)),
+			]
+			discount = flt(rng.uniform(0.01, 40), 2)
+			upstream, doc = self._upstream_and_exempt(
+				lines, taxes=taxes, apply_discount_on="Grand Total", discount_amount=discount
+			)
+			if self._figures(doc) != self._figures(upstream):
+				drifted.append((lines, discount))
+		self.assertEqual(drifted, [])
+
 	def test_uniformly_taxed_deposits_under_exclusive_tax(self):
 		"""Mutation: scale the base by the net share instead of moving within a tax group."""
 		for discount in ({"discount_amount": 9}, {"additional_discount_percentage": 10}):
@@ -2482,6 +2507,15 @@ class TestTillLogsRoundSix(ExemptRowsTestCase):
 		logs = [f for f in self._pending_logs() if len(f.args) > 3 and f.args[3] == DEPOSIT_LINE_DISCOUNT_LOG]
 		self.assertEqual(len(logs), 1, self._pending_titles())
 		return logs[0].args[2]
+
+	def test_is_consolidated_field_on_a_till_sale_does_not_skip_the_line_discount_log(self):
+		"""framework#403: only the server-set ``flags.is_consolidated`` (the merge log,
+		create_return_sales_invoice) marks a consolidated invoice, as upstream 2a8c73991c;
+		the client-settable field on a point-of-sale invoice does not skip the log.
+		Mutation: skip on the ``is_consolidated`` field."""
+		_exempt.add(self.deposit)
+		self._till_sale(is_consolidated=1)
+		self.assertEqual(self._pending_titles(), [DEPOSIT_LINE_DISCOUNT_LOG])
 
 	def test_a_consolidated_pos_invoice_does_not_log_the_line_discount_again(self):
 		"""1: the POS Invoice logs the jars' line discount at its submit. POS closing merges
