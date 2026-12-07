@@ -172,7 +172,8 @@ def _get_item_details(
 	is_portal_quotation = (
 		isinstance(doc, Document) and doc.doctype == "Supplier Quotation" and doc.flags.ignore_permissions
 	)
-	if not is_portal_quotation and not _caller_declared_permission_bypass(doc):
+	caller_bypass = _caller_declared_permission_bypass(doc)
+	if not is_portal_quotation and not caller_bypass:
 		item.check_permission()
 	validate_item_details(ctx, item)
 
@@ -227,7 +228,9 @@ def _get_item_details(
 	ctx.customer = current_customer
 
 	if ctx.customer and cint(ctx.is_pos):
-		out.update(get_pos_profile_item_details_(ctx, ctx.company, update_data=True))
+		out.update(
+			get_pos_profile_item_details_(ctx, ctx.company, update_data=True, permission_bypass=caller_bypass)
+		)
 
 	if item.is_stock_item:
 		update_bin_details(ctx, out, doc)
@@ -1854,11 +1857,17 @@ def get_tax_withholding_category(ctx: frappe._dict, item_doc, out: frappe._dict)
 
 
 @erpnext.normalize_ctx_input(ItemDetailsCtx)
-def get_pos_profile_item_details_(ctx: ItemDetailsCtx, company, pos_profile=None, update_data=False):
+def get_pos_profile_item_details_(
+	ctx: ItemDetailsCtx, company, pos_profile=None, update_data=False, permission_bypass=False
+):
 	res = frappe._dict()
 
 	if not frappe.flags.pos_profile and not pos_profile:
-		pos_profile = frappe.flags.pos_profile = get_pos_profile(company, ctx.pos_profile)
+		# PR-Foundry/framework#403 (fork marker): permission_bypass is only ever the
+		# parent Document's own flag (see _caller_declared_permission_bypass), never wire input.
+		pos_profile = frappe.flags.pos_profile = _get_pos_profile(
+			company, ctx.pos_profile, check_permission=not permission_bypass
+		)
 
 	if pos_profile:
 		for fieldname in ("income_account", "cost_center", "warehouse", "expense_account"):
@@ -1875,8 +1884,17 @@ def get_pos_profile_item_details_(ctx: ItemDetailsCtx, company, pos_profile=None
 
 @frappe.whitelist()
 def get_pos_profile(company: str, pos_profile: str | None = None, user: str | None = None):
+	# Whitelisted: always checks. Internal callers whose parent document already declared
+	# ignore_permissions go through _get_pos_profile (framework#403).
+	return _get_pos_profile(company, pos_profile, user)
+
+
+def _get_pos_profile(
+	company: str, pos_profile: str | None = None, user: str | None = None, check_permission: bool = True
+):
 	if pos_profile:
-		frappe.has_permission("POS Profile", "read", doc=pos_profile, throw=True)
+		if check_permission:
+			frappe.has_permission("POS Profile", "read", doc=pos_profile, throw=True)
 		return frappe.get_cached_doc("POS Profile", pos_profile)
 
 	if not user:
