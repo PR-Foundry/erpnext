@@ -1476,6 +1476,44 @@ class TestPaymentRequest(ERPNextTestSuite):
 			pr.insert,
 		)
 
+	def _make_no_rights_user(self):
+		"""A signed-in user with no roles beyond the automatic ones, removed after the test."""
+		email = f"pr-408-no-rights-{frappe.generate_hash(length=8)}@example.test"
+		user = frappe.get_doc(
+			{"doctype": "User", "email": email, "first_name": "No Rights", "send_welcome_email": 0}
+		).insert(ignore_permissions=True)
+		self.addCleanup(frappe.delete_doc, "User", user.name, force=True, ignore_permissions=True)
+		return user.name
+
+	def test_make_payment_request_refuses_no_rights_caller_before_validating_dt(self):
+		# PR-Foundry/framework#408: the allowlist answer must not reach a caller with no rights.
+		no_rights = self._make_no_rights_user()
+		si = create_sales_invoice()
+
+		with self.set_user(no_rights):
+			with self.assertRaises(frappe.PermissionError) as refused:
+				make_payment_request(dt="x", dn="anything")
+			self.assertNotIn("cannot be created against", str(refused.exception))
+
+			# A non-string dn is an input error too: still refused first.
+			self.assertRaises(frappe.PermissionError, make_payment_request, dt="x", dn=["a"])
+
+			# A payable doctype and a real document: the existing refusal stays.
+			self.assertRaises(frappe.PermissionError, make_payment_request, dt="Sales Invoice", dn=si.name)
+
+		self.assertFalse(frappe.db.exists("Payment Request", {"reference_name": si.name}))
+
+	def test_make_payment_request_still_validates_dt_for_a_permitted_caller(self):
+		# A caller who may create Payment Requests keeps the explanatory message for a bad dt.
+		self.assertTrue(frappe.has_permission("Payment Request", "create"))
+		self.assertRaisesRegex(
+			frappe.ValidationError,
+			re.compile(r"Payment Requests cannot be created against"),
+			make_payment_request,
+			dt="x",
+			dn="anything",
+		)
+
 	def test_payment_request_print_format_must_match_reference(self):
 		print_format = frappe.get_doc(
 			{

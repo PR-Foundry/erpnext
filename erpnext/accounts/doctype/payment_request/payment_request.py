@@ -910,7 +910,14 @@ def make_payment_request(**args):
 	args = frappe._dict(args)
 	is_portal_payment = args.order_type == "Shopping Cart"
 	if is_portal_payment:
+		# Authorises the portal caller itself (their own customer's submitted document) and refuses
+		# anything else with the same PermissionError, before any input is validated.
 		args = get_portal_payment_args(args.dt, args.dn, args.submit_doc)
+	else:
+		# PR-Foundry/framework#408: refuse a caller who may not create a Payment Request before
+		# anything is said about its inputs. This check does not depend on dt or dn, so it can run
+		# first; a caller without the right gets the same PermissionError whatever it sent.
+		frappe.has_permission("Payment Request", "create", throw=True)
 
 	if args.dt not in ALLOWED_DOCTYPES_FOR_PAYMENT_REQUEST:
 		frappe.throw(_("Payment Requests cannot be created against: {0}").format(frappe.bold(args.dt)))
@@ -919,7 +926,7 @@ def make_payment_request(**args):
 		frappe.throw(_("Invalid parameter. 'dn' should be of type str"))
 
 	if not is_portal_payment:
-		frappe.has_permission("Payment Request", "create", throw=True)
+		# Needs a dt that is known to be a payable doctype, so it follows the allowlist check.
 		frappe.has_permission(args.dt, "read", args.dn, throw=True)
 
 	ref_doc = args.ref_doc or frappe.get_doc(args.dt, args.dn)
