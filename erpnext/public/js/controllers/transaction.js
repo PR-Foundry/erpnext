@@ -1116,8 +1116,10 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 			} else {
 				// Replace all occurences of comma with line feed
 				item.serial_no = item.serial_no.replace(/,/g, "\n");
-				item.conversion_factor = item.conversion_factor || 1;
-				if (!doc.is_return) {
+				if (!item.conversion_factor && (!item.uom || item.uom === item.stock_uom)) {
+					item.conversion_factor = 1;
+				}
+				if (!doc.is_return && item.conversion_factor) {
 					setTimeout(() => {
 						me.update_qty(cdt, cdn);
 					}, 300);
@@ -1302,19 +1304,10 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 				party_name = me.frm.doc[party_type.toLowerCase()];
 			}
 			if (party_name) {
-				frappe.call({
-					method: "frappe.client.get_value",
-					type: "GET",
-					args: {
-						doctype: party_type,
-						filters: { name: party_name },
-						fieldname: "default_currency",
-					},
-					callback: function (r) {
-						if (r.message) {
-							set_currency(r.message.default_currency);
-						}
-					},
+				frappe.db.get_value(party_type, party_name, "default_currency").then((r) => {
+					// a select-only user gets no default_currency; keep the currency then
+					const can_read = "default_currency" in r.message;
+					set_currency(can_read ? r.message.default_currency : me.frm.doc.currency);
 				});
 			} else {
 				set_currency();
@@ -1808,15 +1801,20 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 		var me = this;
 		var item = frappe.get_doc(cdt, cdn);
 		if (item.item_code && item.uom) {
+			const { item_code, uom } = item;
+			const is_current = () => item.item_code === item_code && item.uom === uom;
 			return this.frm.call({
 				method: "erpnext.stock.get_item_details.get_conversion_factor",
 				type: "GET",
 				args: {
-					item_code: item.item_code,
-					uom: item.uom,
+					item_code: item_code,
+					uom: uom,
+					throw_if_missing: 1,
 				},
+				// ignore a response for an item or uom the row no longer has
+				error: () => is_current() && frappe.model.set_value(cdt, cdn, "conversion_factor", 0),
 				callback: function (r) {
-					if (!r.exc) {
+					if (!r.exc && is_current()) {
 						frappe.model.set_value(cdt, cdn, "conversion_factor", r.message.conversion_factor);
 						frappe.run_serially([
 							() => me.apply_price_list(item, true),
@@ -2655,7 +2653,8 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 									);
 							},
 							() => {
-								if (r.message.parent.plc_conversion_rate)
+								// a rate of 0 means none was found, keep it so the user is asked for one
+								if (r.message.parent.price_list_currency)
 									me.frm.set_value(
 										"plc_conversion_rate",
 										r.message.parent.plc_conversion_rate
@@ -2891,11 +2890,15 @@ erpnext.TransactionController = class TransactionController extends erpnext.taxe
 
 		return Promise.all(
 			templates.map((tax_template) =>
-				frappe.xcall("erpnext.stock.get_item_details.get_item_tax_map", {
-					doc,
-					tax_template,
-					as_json: true,
-				})
+				frappe.xcall(
+					"erpnext.stock.get_item_details.get_item_tax_map",
+					{
+						doc,
+						tax_template,
+						as_json: true,
+					},
+					"QUERY"
+				)
 			)
 		)
 			.then((item_tax_rates) => {

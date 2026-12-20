@@ -66,6 +66,7 @@ class RequiredItemsService:
 		if not self.doc.fg_warehouse:
 			self.doc.fg_warehouse = self.doc.get_default_fg_warehouse()
 
+		self.doc.set_default_source_warehouse()
 		self.set_required_items()
 		self.doc.set_work_order_operations()
 
@@ -132,11 +133,12 @@ class RequiredItemsService:
 				self.doc.project = item.get("project")
 
 	def _item_source_warehouse(self, item, reset_source_warehouse):
-		if reset_source_warehouse:
+		# a subcontracting inward order's header is the customer's warehouse, it wins over the BOM
+		if reset_source_warehouse or (self.doc.subcontracting_inward_order and self.doc.source_warehouse):
 			return self.doc.source_warehouse
 		return (
-			self.doc.source_warehouse
-			or item.source_warehouse
+			item.source_warehouse
+			or self.doc.source_warehouse
 			or item.default_warehouse
 			or self._item_group_warehouse(item)
 		)
@@ -251,8 +253,9 @@ class RequiredItemsService:
 			flt(transferred_items.get(item_code) or 0) / required_qty
 			for item_code, required_qty in required_by_item.items()
 		)
-		min_fraction = min(min_fraction, 1.0)
-		material_transferred = max(min_fraction * flt(self.doc.qty), sum_fg_completed_qty)
+		material_transferred = max(
+			min(min_fraction * flt(self.doc.qty), self.doc.target_qty), sum_fg_completed_qty
+		)
 		self.doc.db_set(
 			"material_transferred_for_manufacturing",
 			flt(material_transferred, self.doc.precision("material_transferred_for_manufacturing")),
@@ -282,10 +285,12 @@ class RequiredItemsService:
 	def validate_incoming_material_demand(self, incoming_qty_by_item):
 		"""Reject demand exceeding the pending requirement; callers must hold the
 		work order row lock (for_update=True)."""
-		required_by_item = {}
+		allowed_by_item = {}
 		uom_by_item = {}
 		for row in self.doc.required_items:
-			required_by_item[row.item_code] = required_by_item.get(row.item_code, 0.0) + flt(row.required_qty)
+			allowed_by_item[row.item_code] = allowed_by_item.get(
+				row.item_code, 0.0
+			) + get_allowed_transfer_qty(row.required_qty, self.doc, row.stock_uom)
 			uom_by_item.setdefault(row.item_code, row.stock_uom)
 
 		transferred = self._material_transfer_qty_by_item(is_return=0)
@@ -294,11 +299,11 @@ class RequiredItemsService:
 		precision = frappe.get_precision("Work Order Item", "required_qty")
 
 		for item_code, incoming_qty in incoming_qty_by_item.items():
-			if item_code not in required_by_item:
+			if item_code not in allowed_by_item:
 				continue
 
 			pending = flt(
-				get_allowed_transfer_qty(required_by_item[item_code])
+				allowed_by_item[item_code]
 				- flt(transferred.get(item_code))
 				- flt(requested.get(item_code))
 				- flt(picked.get(item_code)),
@@ -482,9 +487,7 @@ class RequiredItemsService:
 		Update consumed qty from submitted stock entries
 		against a work order for each stock item
 		"""
-		wip_warehouse = self.doc.wip_warehouse
-		if self.doc.skip_transfer and not self.doc.from_wip_warehouse:
-			wip_warehouse = None
+		wip_warehouse = self.doc.wip_warehouse if self.doc.uses_wip_warehouse else None
 
 		consumed_by_item = self._consumed_qty_by_item()
 		consumed_by_row = distribute_over_rows(self.doc.required_items, consumed_by_item)
@@ -644,12 +647,15 @@ def distribute_transfers_over_rows(rows, qty_by_item_warehouse_and_operation):
 	return qty_by_row
 
 
-def get_allowed_transfer_qty(required_qty):
-	"""Required qty plus the Transfer Extra Materials Percentage allowance."""
+def get_allowed_transfer_qty(required_qty, work_order=None, stock_uom=None):
+	"""Required qty for the Work Order's target qty, plus the Transfer Extra Materials Percentage allowance."""
 	extra_pct = flt(
 		frappe.db.get_single_value("Manufacturing Settings", "transfer_extra_materials_percentage")
 	)
-	return flt(required_qty) + flt(required_qty) * extra_pct / 100
+	target_qty = (
+		work_order.get_required_qty_for_target(required_qty, stock_uom) if work_order else flt(required_qty)
+	)
+	return target_qty + flt(required_qty) * extra_pct / 100
 
 
 def is_row_of_operation(row, operation):

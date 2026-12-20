@@ -282,6 +282,7 @@ class AccountsController(TransactionBase):
 		):
 			self.validate_zero_qty_for_return_invoices_with_stock()
 
+		self.flag_zero_rates_entered()
 		if self.get("_action") and self._action != "update_after_submit":
 			self.set_missing_values(for_validate=True)
 
@@ -322,7 +323,7 @@ class AccountsController(TransactionBase):
 		tax_service.set_taxes_and_charges()
 
 		if self.meta.get_field("currency"):
-			self.calculate_taxes_and_totals()
+			self.calculate_taxes_and_totals_with_advances()
 			if self.get("shipping_rule") and self.get("_action") in ("save", "submit"):
 				validate_untaxed_shipping_charge(self)
 
@@ -351,12 +352,6 @@ class AccountsController(TransactionBase):
 						frappe.bold(_("Advance Payments")),
 					)
 				)
-
-			pos_check_field = "is_pos" if self.doctype == "Sales Invoice" else "is_paid"
-			if cint(self.allocate_advances_automatically) and not cint(self.get(pos_check_field)):
-				from erpnext.accounts.services.advances import set_advances
-
-				set_advances(self)
 
 			self.set_advance_gain_or_loss()
 
@@ -794,12 +789,46 @@ class AccountsController(TransactionBase):
 			self.outstanding_amount - paid_in_party_currency, self.precision("outstanding_amount")
 		)
 
+	def flag_zero_rates_entered(self):
+		# set_missing_values fills a left-out rate with 0, so a 0 entered with no discount or margin is told apart here
+		for item in self.get("items") or []:
+			item.flags.keep_zero_rate = (
+				item.get("rate") is not None
+				and not item.flags.rate_left_out
+				and not flt(item.rate)
+				and not any(
+					flt(item.get(field))
+					for field in ("discount_percentage", "discount_amount", "margin_rate_or_amount")
+				)
+			)
+
 	def set_missing_values(self, for_validate=False):
 		if frappe.in_test:
 			for fieldname in ["posting_date", "transaction_date"]:
 				if self.meta.get_field(fieldname) and not self.get(fieldname):
 					self.set(fieldname, today())
 					break
+
+	def calculate_taxes_and_totals_with_advances(self):
+		if not self.should_allocate_advances():
+			self.calculate_taxes_and_totals()
+			return
+
+		from erpnext.accounts.services.advances import set_advances
+
+		# rows of the previous save may be used up elsewhere; allocation needs fresh totals and vice versa
+		self.set("advances", [])
+		self.calculate_taxes_and_totals()
+		set_advances(self)
+		if self.advances:
+			self.calculate_taxes_and_totals()
+
+	def should_allocate_advances(self) -> bool:
+		if self.doctype not in ("Sales Invoice", "Purchase Invoice"):
+			return False
+
+		pos_check_field = "is_pos" if self.doctype == "Sales Invoice" else "is_paid"
+		return bool(cint(self.allocate_advances_automatically) and not cint(self.get(pos_check_field)))
 
 	def calculate_taxes_and_totals(self):
 		from erpnext.controllers.taxes_and_totals import calculate_taxes_and_totals
@@ -993,6 +1022,8 @@ class AccountsController(TransactionBase):
 							set(get_applied_pricing_rules(ctx.get("pricing_rules")))
 							- set(get_applied_pricing_rules(ret.get("pricing_rules")))
 						)
+					if item.get("rate") is None:
+						item.flags.rate_left_out = True
 					for fieldname, value in ret.items():
 						if item.meta.get_field(fieldname) and value is not None:
 							if (
@@ -1434,6 +1465,7 @@ class AccountsController(TransactionBase):
 		elif self.doctype in ["Sales Order", "Purchase Order"]:
 			if frappe.get_single_value("Accounts Settings", "unlink_advance_payment_on_cancelation_of_order"):
 				unlink_ref_doc_from_payment_entries(self)
+				self.set_total_advance_paid()
 
 			if self.doctype == "Sales Order":
 				self.unlink_ref_doc_from_po()

@@ -8,6 +8,7 @@ import frappe
 from frappe import _
 from frappe.core.doctype.role.role import get_users
 from frappe.model.document import Document
+from frappe.model.naming import make_autoname
 from frappe.query_builder.functions import Max, Min, Sum
 from frappe.utils import add_days, cint, flt, formatdate, get_datetime, get_user_display_id, getdate
 
@@ -74,7 +75,6 @@ class StockLedgerEntry(Document):
 		stock_uom: DF.Link | None
 		stock_value: DF.Currency
 		stock_value_difference: DF.Currency
-		to_rename: DF.Check
 		valuation_rate: DF.Currency
 		voucher_detail_no: DF.Data | None
 		voucher_no: DF.DynamicLink | None
@@ -83,13 +83,9 @@ class StockLedgerEntry(Document):
 	# end: auto-generated types
 
 	def autoname(self):
-		"""
-		Temporarily name doc for fast insertion
-		name will be changed using autoname options (in a scheduled job)
-		"""
-		self.name = frappe.generate_hash(txt="", length=10)
-		if self.meta.autoname == "hash":
-			self.to_rename = 0
+		"""Hash even when a v11 Property Setter sets a series: a series locks its counter row on every insert."""
+		if self.meta.autoname != "hash":
+			self.name = make_autoname("hash", self.doctype)
 
 	def validate(self):
 		self.flags.ignore_submit_comment = True
@@ -125,7 +121,7 @@ class StockLedgerEntry(Document):
 		available_qty = self.get_available_qty_after_prev_transaction(dimensions)
 
 		diff = flt(available_qty + flt(self.actual_qty), flt_precision)  # qty after current transaction
-		if diff < 0 and abs(diff) > 0.0001:
+		if diff < 0:
 			self.throw_validation_error(diff, dimensions)
 
 		if not self.flags.defer_future_dimension_check:
@@ -146,7 +142,7 @@ class StockLedgerEntry(Document):
 	def validate_future_inventory_dimension_balance(self, balance, dimensions, precision):
 		for actual_qty in self.get_future_dimension_qty(dimensions):
 			balance = flt(balance + flt(actual_qty), precision)
-			if balance < 0 and abs(balance) > 0.0001:
+			if balance < 0:
 				self.throw_validation_error(balance, dimensions)
 
 	def get_available_qty_after_prev_transaction(self, dimensions):

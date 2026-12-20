@@ -1317,6 +1317,7 @@ class TestSalesInvoice(ERPNextTestSuite):
 		"Accounts Settings",
 		{"add_taxes_from_item_tax_template": 0, "add_taxes_from_taxes_and_charges_template": 0},
 	)
+	@ERPNextTestSuite.change_settings("Selling Settings", {"enable_discount_accounting": 0})
 	def test_rounded_total_with_cash_discount(self):
 		si = frappe.copy_doc(self.globalTestRecords["Sales Invoice"][2])
 
@@ -1332,12 +1333,19 @@ class TestSalesInvoice(ERPNextTestSuite):
 		si.set("taxes", [])
 		si.apply_discount_on = "Grand Total"
 		si.is_cash_or_non_trade_discount = 1
+		si.additional_discount_account = "_Test Account Discount - _TC"
 		si.discount_amount = 1
 		si.insert()
 
 		self.assertEqual(si.grand_total, 14959.66)
 		self.assertEqual(si.rounded_total, 14960)
 		self.assertEqual(si.rounding_adjustment, 0.34)
+
+		# moving the discount to Net Total must clear the hidden cash discount flag
+		si.apply_discount_on = "Net Total"
+		si.save()
+		self.assertEqual(si.is_cash_or_non_trade_discount, 0)
+		si.submit()
 
 	def test_payment(self):
 		w = self.make()
@@ -1521,6 +1529,40 @@ class TestSalesInvoice(ERPNextTestSuite):
 
 		self.assertEqual(pos_return.get("payments")[0].amount, -500)
 		self.assertEqual(pos_return.get("payments")[1].amount, -500)
+
+	def test_partial_pos_return_refunds_total(self):
+		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
+
+		pos_profile = make_pos_profile()
+		pos_profile.payments = []
+		pos_profile.append("payments", {"default": 1, "mode_of_payment": "Cash"})
+		pos_profile.save()
+
+		for payments, currency, conversion_rate, refund_mode in (
+			({"Cash": 200}, "INR", 1, "Cash"),
+			({"Bank Draft": 200}, "INR", 1, "Bank Draft"),
+			({"Cash": 100, "Bank Draft": 100}, "INR", 1, "Cash"),
+			({"Cash": 200}, "USD", 50, "Cash"),
+		):
+			with self.subTest(payments=payments, currency=currency):
+				pos = create_sales_invoice(
+					qty=2, rate=100, currency=currency, conversion_rate=conversion_rate, do_not_save=True
+				)
+				pos.is_pos = 1
+				pos.pos_profile = pos_profile.name
+				pos.disable_rounded_total = 1
+				for mode_of_payment, amount in payments.items():
+					pos.append("payments", {"mode_of_payment": mode_of_payment, "amount": amount})
+				pos.save().submit()
+
+				pos_return = make_sales_return(pos.name)
+				pos_return.items[0].qty = -1
+				pos_return.save()
+
+				refunds = [(row.mode_of_payment, row.amount) for row in pos_return.payments if row.amount]
+				self.assertEqual(refunds, [(refund_mode, -100)])
+				self.assertEqual(pos_return.base_paid_amount, -100 * conversion_rate)
+				self.assertEqual(pos_return.outstanding_amount, 0)
 
 	def test_pos_change_amount(self):
 		make_pos_profile(
@@ -1817,6 +1859,45 @@ class TestSalesInvoice(ERPNextTestSuite):
 		self.assertEqual(flt(cash_entry["debit"]), 5000.0)
 
 		frappe.db.set_single_value("POS Settings", "post_change_gl_entries", 1)
+
+	@ERPNextTestSuite.change_settings("POS Settings", {"post_change_gl_entries": 0})
+	def test_pos_change_account_edited_after_submit(self):
+		petty_cash = create_account(
+			account_name="_Test Petty Cash",
+			parent_account="Cash In Hand - _TC",
+			company="_Test Company",
+			account_type="Cash",
+		)
+
+		si = create_sales_invoice(do_not_save=True)
+		si.is_pos = 1
+		si.account_for_change_amount = "Cash - _TC"
+		si.append("payments", {"mode_of_payment": "Cash", "account": "Cash - _TC", "amount": 150})
+		si.submit()
+		self.assertEqual(si.change_amount, 50)
+
+		def ledger_balances():
+			balances = {}
+			for gle in frappe.get_all(
+				"GL Entry",
+				filters={"voucher_no": si.name, "is_cancelled": 0},
+				fields=["account", "debit", "credit"],
+			):
+				balances[gle.account] = balances.get(gle.account, 0) + gle.debit - gle.credit
+			return balances
+
+		si.reload()
+		si.account_for_change_amount = petty_cash
+		si.save()
+		self.assertEqual(
+			ledger_balances(),
+			{"Cash - _TC": 150, petty_cash: -50, "Debtors - _TC": 0, "Sales - _TC": -100},
+		)
+
+		si.reload()
+		si.account_for_change_amount = "Cash - _TC"
+		si.save()
+		self.assertEqual(ledger_balances(), {"Cash - _TC": 100, "Debtors - _TC": 0, "Sales - _TC": -100})
 
 	def test_stock_delivered_but_not_billed_gl_on_invoice(self):
 		company = "_Test SDBNB Company"
@@ -2280,6 +2361,14 @@ class TestSalesInvoice(ERPNextTestSuite):
 				cr_note = make_sales_return(si.name)
 				cr_note.submit()
 				self.assertEqual([d.sales_person for d in cr_note.sales_team], [sales_person])
+
+			with self.subTest("rate adjustment against the invoice is allowed"):
+				debit_note = make_sales_return(si.name)
+				debit_note.is_return = 0
+				debit_note.is_debit_note = 1
+				debit_note.items[0].qty = 1
+				debit_note.save()
+				self.assertEqual([d.sales_person for d in debit_note.sales_team], [sales_person])
 
 			with self.subTest("sales person newly assigned on the return is rejected"):
 				cr_note = make_sales_return(si.name)
@@ -4634,6 +4723,32 @@ class TestSalesInvoice(ERPNextTestSuite):
 			self, target_doc.name, pi_gl_entries, add_days(nowdate(), -1), voucher_type="Purchase Invoice"
 		)
 
+	def test_amended_internal_purchase_invoice_keeps_its_sales_invoice(self):
+		si, pi = make_internal_sales_and_purchase_invoice()
+		pi.cancel()
+		pi.reload()
+
+		amended_pi = frappe.copy_doc(pi)
+		amended_pi.amended_from = pi.name
+		amended_pi.submit()
+
+		self.assertEqual(amended_pi.inter_company_invoice_reference, si.name)
+		self.assertEqual(si.get_db_value("inter_company_invoice_reference"), amended_pi.name)
+
+	def test_amended_sales_invoice_drops_its_cancelled_purchase_invoice(self):
+		si, pi = make_internal_sales_and_purchase_invoice()
+		si.reload()
+		si.cancel()
+		pi.reload()
+		pi.cancel()
+		si.reload()
+
+		amended_si = frappe.copy_doc(si)
+		amended_si.amended_from = si.name
+		amended_si.submit()
+
+		self.assertFalse(amended_si.inter_company_invoice_reference)
+
 	def test_internal_transfer_gl_precision_issues(self):
 		# Make a stock queue of an item with two valuations
 
@@ -5577,8 +5692,6 @@ class TestSalesInvoice(ERPNextTestSuite):
 	)
 	@ERPNextTestSuite.change_settings("Selling Settings", {"allow_negative_rates_for_items": 1})
 	def test_return_rate_correction_through_set_value_is_not_blocked(self):
-		from frappe.client import set_value
-
 		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
 		from erpnext.selling.doctype.sales_order.mapper import make_sales_invoice as make_si_from_so
 		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
@@ -5600,7 +5713,7 @@ class TestSalesInvoice(ERPNextTestSuite):
 		frappe.db.set_single_value("Accounts Settings", "role_allowed_to_over_bill", None)
 
 		# correcting the rate through the api saves the row before its amount is recomputed
-		set_value("Sales Invoice Item", return_si.items[0].name, "rate", 150)
+		frappe.set_value("Sales Invoice Item", return_si.items[0].name, "rate", 150)
 		return_si.reload()
 		self.assertEqual(return_si.items[0].rate, 150)
 		self.assertEqual(return_si.items[0].amount, -150)
@@ -6189,6 +6302,15 @@ class TestSalesInvoice(ERPNextTestSuite):
 
 		for doc in (invoice, mapped_invoice):
 			self.assertIn(payment_entry.name, [row.reference_name for row in doc.advances])
+
+		self.assertEqual(invoice.total_advance, sum(row.allocated_amount for row in invoice.advances))
+		self.assertEqual(invoice.outstanding_amount, invoice.grand_total - invoice.total_advance)
+
+		# advances are allocated again, not kept from the previous save
+		invoice.items[0].rate = 100
+		invoice.save()
+		self.assertEqual(sum(row.allocated_amount for row in invoice.advances), 100)
+		self.assertEqual((invoice.total_advance, invoice.outstanding_amount), (100, 0))
 
 	def test_taxes_merging_from_delivery_note(self):
 		from erpnext.stock.doctype.delivery_note.test_delivery_note import create_delivery_note
@@ -6817,7 +6939,7 @@ class TestSalesInvoice(ERPNextTestSuite):
 			pos.append("payments", {"mode_of_payment": "Cash", "amount": 1000})
 			self.assertRaises(frappe.ValidationError, pos.insert)
 
-	def test_stand_alone_credit_note_valuation(self):
+	def test_stand_alone_credit_note_for_batch_without_history(self):
 		item_code = "_Test Item for Credit Note Valuation"
 		make_item_for_si(
 			item_code,
@@ -6828,31 +6950,63 @@ class TestSalesInvoice(ERPNextTestSuite):
 				"batch_number_series": "BATCH-TCNV.####",
 			},
 		)
+		batch_no = frappe.get_doc({"doctype": "Batch", "item": item_code}).insert().name
+
+		return_args = get_stand_alone_return_args(item_code, batch_no=batch_no)
+		# the selling rate is no cost, so the user gives one
+		self.assertRaisesRegex(frappe.ValidationError, "Valuation Rate", create_sales_invoice, **return_args)
+
+		si = create_sales_invoice(**return_args, incoming_rate=100)
+
+		incoming_rate = frappe.db.get_value(
+			"Stock Ledger Entry", {"voucher_type": "Sales Invoice", "voucher_no": si.name}, "incoming_rate"
+		)
+		self.assertEqual(incoming_rate, 100.0)
+
+	def test_stand_alone_credit_note_fifo_at_valuation_rate(self):
+		company = "_Test Company with perpetual inventory"
+		item_code = make_item_for_si(
+			"_Test Item for Credit Note FIFO Rate", {"valuation_method": "FIFO"}
+		).name
+		make_stock_entry(item_code=item_code, target="Stores - TCP1", company=company, qty=1, basic_rate=10)
+		make_stock_entry(item_code=item_code, target="Stores - TCP1", company=company, qty=1, basic_rate=20)
+
+		for qty in (-1, -2):
+			si = create_sales_invoice(**get_stand_alone_return_args(item_code, qty=qty), do_not_submit=1)
+			self.assertEqual(si.items[0].incoming_rate, 15)
+
+	def test_stand_alone_credit_note_keeps_entered_incoming_rate(self):
+		item_code = make_item_for_si("_Test Item for Credit Note Entered Rate").name
+		si = create_sales_invoice(
+			**get_stand_alone_return_args(item_code), incoming_rate=100, do_not_submit=1
+		)
+
+		si.items[0].qty = si.items[0].stock_qty = -1
+		si.save()
+		self.assertEqual(si.items[0].incoming_rate, 100)
+
+		si.items[0].warehouse = "Finished Goods - TCP1"
+		si.items[0].incoming_rate = 150
+		si.save()
+		self.assertEqual(si.items[0].incoming_rate, 150)
+
+	def test_sale_draft_turned_into_stand_alone_credit_note_takes_valuation_rate(self):
+		company = "_Test Company with perpetual inventory"
+		item_code = make_item_for_si(
+			"_Test Item for Credit Note From Sale", {"valuation_method": "FIFO"}
+		).name
+		make_stock_entry(item_code=item_code, target="Stores - TCP1", company=company, qty=1, basic_rate=10)
+		make_stock_entry(item_code=item_code, target="Stores - TCP1", company=company, qty=1, basic_rate=20)
 
 		si = create_sales_invoice(
-			item=item_code,
-			qty=-2,
-			rate=1200,
-			is_return=1,
-			update_stock=1,
+			**get_stand_alone_return_args(item_code, qty=1, is_return=0), do_not_submit=1
 		)
+		self.assertEqual(si.items[0].incoming_rate, 10)
 
-		stock_ledger_entry = frappe.db.get_value(
-			"Stock Ledger Entry",
-			{
-				"voucher_type": "Sales Invoice",
-				"voucher_no": si.name,
-				"item_code": item_code,
-				"warehouse": "_Test Warehouse - _TC",
-			},
-			["incoming_rate", "valuation_rate", "actual_qty as qty", "stock_value_difference"],
-			as_dict=True,
-		)
-
-		self.assertEqual(stock_ledger_entry.incoming_rate, 1200.0)
-		self.assertEqual(stock_ledger_entry.valuation_rate, 1200.0)
-		self.assertEqual(stock_ledger_entry.qty, 2.0)
-		self.assertEqual(stock_ledger_entry.stock_value_difference, 2400.0)
+		si.is_return = 1
+		si.items[0].qty = si.items[0].stock_qty = -1
+		si.save()
+		self.assertEqual(si.items[0].incoming_rate, 15)
 
 	def test_stand_alone_credit_note_zero_valuation(self):
 		item_code = "_Test Item for Credit Note Zero Valuation"
@@ -6891,6 +7045,39 @@ class TestSalesInvoice(ERPNextTestSuite):
 		self.assertEqual(stock_ledger_entry.valuation_rate, 0.0)
 		self.assertEqual(stock_ledger_entry.qty, 2.0)
 		self.assertEqual(stock_ledger_entry.stock_value_difference, 0.0)
+
+	def test_stand_alone_credit_note_zero_valuation_with_stock(self):
+		item_code = make_item_for_si("_Test Item for Zero Valued Return", {"is_stock_item": 1}).name
+		make_stock_entry(
+			item_code=item_code,
+			target="_Test Warehouse - _TC",
+			qty=10,
+			basic_rate=100,
+			posting_date=add_days(nowdate(), -2),
+		)
+
+		si = create_sales_invoice(
+			item=item_code,
+			qty=-2,
+			rate=300,
+			is_return=1,
+			update_stock=1,
+			allow_zero_valuation_rate=1,
+		)
+
+		self.assertEqual(si.items[0].incoming_rate, 0.0)
+		stock_value_difference = frappe.db.get_value(
+			"Stock Ledger Entry",
+			{"voucher_no": si.name, "item_code": item_code},
+			"stock_value_difference",
+		)
+		self.assertEqual(stock_value_difference, 0.0)
+
+	def test_return_keeps_allow_zero_valuation_rate(self):
+		from erpnext.accounts.doctype.sales_invoice.mapper import make_sales_return
+
+		si = create_sales_invoice(allow_zero_valuation_rate=1)
+		self.assertEqual(make_sales_return(si.name).items[0].allow_zero_valuation_rate, 1)
 
 	def test_stand_alone_credit_note_for_sold_out_batch_uses_batch_rate(self):
 		item_code = "_Test Item for Credit Note Sold Out Batch"
@@ -7208,6 +7395,81 @@ class TestSalesInvoice(ERPNextTestSuite):
 		with self.change_settings("Selling Settings", {"validate_selling_price": 1}):
 			si.save()
 
+	def test_party_account_not_allowed_as_income_or_tax_account(self):
+		si = create_sales_invoice(do_not_save=True)
+		si.items[0].income_account = "Creditors - _TC"
+		self.assertRaisesRegex(frappe.ValidationError, "is a Payable account", si.save)
+
+		si = create_sales_invoice(do_not_save=True)
+		si.append(
+			"taxes",
+			{
+				"charge_type": "On Net Total",
+				"account_head": "Debtors - _TC",
+				"description": "Test Tax",
+				"rate": 10,
+				"cost_center": "Main - _TC",
+			},
+		)
+		self.assertRaisesRegex(frappe.ValidationError, "is a Receivable account", si.save)
+
+	@ERPNextTestSuite.change_settings(
+		"Selling Settings", {"maintain_same_sales_rate": 1, "maintain_same_rate_action": "Stop"}
+	)
+	@ERPNextTestSuite.change_settings(
+		"Accounts Settings", {"over_billing_allowance": 0, "role_allowed_to_over_bill": None}
+	)
+	def test_rate_adjustment_does_not_bill_order_or_delivery_note(self):
+		"""A rate adjustment on a partly billed delivery leaves the rest billable."""
+		from erpnext.accounts.doctype.sales_invoice.mapper import (
+			make_delivery_note as make_delivery_note_from_invoice,
+		)
+		from erpnext.selling.doctype.sales_order.mapper import make_delivery_note
+		from erpnext.selling.doctype.sales_order.test_sales_order import make_sales_order
+
+		so = make_sales_order(rate=450, qty=2, po_no="PO-RATE-ADJ")
+		dn = make_delivery_note(so.name)
+		dn.submit()
+		si = make_sales_invoice(dn.name)
+		si.items[0].qty = 1
+		si.submit()
+
+		debit_note = frappe.copy_doc(si)
+		debit_note.is_debit_note = 1
+		debit_note.return_against = si.name
+		debit_note.po_no = None
+		debit_note.items[0].rate = debit_note.items[0].price_list_rate = 50
+		debit_note.items[0].discount_percentage = debit_note.items[0].discount_amount = 0
+		debit_note.submit()
+
+		self.assertFalse(debit_note.items[0].so_detail or debit_note.items[0].dn_detail)
+		self.assertEqual(debit_note.po_no, "PO-RATE-ADJ")
+		self.assertEqual(frappe.db.get_value("Sales Order Item", so.items[0].name, "billed_amt"), 450)
+		self.assertEqual(frappe.db.get_value("Delivery Note Item", dn.items[0].name, "billed_amt"), 450)
+		self.assertRaises(frappe.ValidationError, make_delivery_note_from_invoice, debit_note.name)
+
+		rest = make_sales_invoice(dn.name)
+		self.assertEqual(rest.items[0].qty, 1)
+		rest.submit()
+		self.assertEqual(frappe.db.get_value("Sales Order", so.name, "per_billed"), 100)
+
+
+def get_stand_alone_return_args(item_code, **args):
+	return {
+		"company": "_Test Company with perpetual inventory",
+		"debit_to": "Debtors - TCP1",
+		"warehouse": "Stores - TCP1",
+		"income_account": "Sales - TCP1",
+		"expense_account": "Cost of Goods Sold - TCP1",
+		"cost_center": "Main - TCP1",
+		"item": item_code,
+		"qty": -2,
+		"rate": 1200,
+		"is_return": 1,
+		"update_stock": 1,
+		**args,
+	}
+
 
 def make_item_for_si(item_code, properties=None):
 	from erpnext.stock.doctype.item.test_item import make_item
@@ -7521,6 +7783,32 @@ def add_taxes(doc):
 			"rate": 12,
 		},
 	)
+
+
+def make_internal_sales_and_purchase_invoice():
+	si = create_sales_invoice(
+		company="_Test Company with perpetual inventory",
+		customer="_Test Internal Customer 2",
+		debit_to="Debtors - TCP1",
+		warehouse="Stores - TCP1",
+		income_account="Sales - TCP1",
+		expense_account="Cost of Goods Sold - TCP1",
+		cost_center="Main - TCP1",
+		currency="INR",
+		do_not_save=1,
+	)
+	si.selling_price_list = "_Test Price List Rest of the World"
+	si.update_stock = 1
+	si.items[0].target_warehouse = "Work In Progress - TCP1"
+	make_stock_entry(
+		target="Stores - TCP1", company="_Test Company with perpetual inventory", qty=1, basic_rate=100
+	)
+	si.submit()
+
+	pi = make_inter_company_transaction("Sales Invoice", si.name)
+	pi.items[0].warehouse = "Finished Goods - TCP1"
+	pi.submit()
+	return si, pi
 
 
 def make_recurring_reference_invoice(from_date, to_date, service_dates):

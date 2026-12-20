@@ -362,7 +362,8 @@ class PurchaseInvoice(BuyingController):
 		pre_submit_validation(self, check_prev_docstatus=True)
 
 	def reset_receipt_qty(self):
-		"""Clear qty left over from Update Stock once it is turned off."""
+		"""Clear qty left over from Update Stock once it is turned off, and keep a debit note's received qty
+		in step with its returned qty."""
 		if self.update_stock:
 			return
 
@@ -370,6 +371,8 @@ class PurchaseInvoice(BuyingController):
 			if not row.pr_detail:
 				row.received_qty = 0
 				row.rejected_qty = 0
+			elif self.is_return:
+				row.received_qty = flt(row.qty + row.rejected_qty, row.precision("received_qty"))
 
 	def set_percentage_received(self):
 		total_billed_qty = 0.0
@@ -687,15 +690,22 @@ class PurchaseInvoice(BuyingController):
 			throw(_("Please enter a valid Write Off Cost Center"))
 
 	def check_prev_docstatus(self):
+		submitted_orders = self.get_submitted_names("Purchase Order", "purchase_order")
+		submitted_receipts = self.get_submitted_names("Purchase Receipt", "purchase_receipt")
 		for d in self.get("items"):
-			if d.purchase_order:
-				submitted = frappe.db.exists("Purchase Order", {"docstatus": 1, "name": d.purchase_order})
-				if not submitted:
-					frappe.throw(_("Purchase Order {0} is not submitted").format(d.purchase_order))
-			if d.purchase_receipt:
-				submitted = frappe.db.exists("Purchase Receipt", {"docstatus": 1, "name": d.purchase_receipt})
-				if not submitted:
-					frappe.throw(_("Purchase Receipt {0} is not submitted").format(d.purchase_receipt))
+			if d.purchase_order and d.purchase_order not in submitted_orders:
+				frappe.throw(_("Purchase Order {0} is not submitted").format(d.purchase_order))
+			if d.purchase_receipt and d.purchase_receipt not in submitted_receipts:
+				frappe.throw(_("Purchase Receipt {0} is not submitted").format(d.purchase_receipt))
+
+	def get_submitted_names(self, doctype, fieldname):
+		names = {d.get(fieldname) for d in self.get("items") if d.get(fieldname)}
+		if not names:
+			return set()
+
+		return set(
+			frappe.get_all(doctype, filters={"docstatus": 1, "name": ["in", list(names)]}, pluck="name")
+		)
 
 	def update_status_updater_args(self):
 		if is_billed_by_qty():
@@ -1132,7 +1142,6 @@ def get_list_context(context=None):
 			"show_search": True,
 			"no_breadcrumbs": True,
 			"title": _("Purchase Invoices"),
-			"list_template": "templates/includes/list/list.html",
 		}
 	)
 	return list_context

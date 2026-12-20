@@ -486,6 +486,7 @@ def get_projectwise_timesheet_data(
 	parent: str | None = None,
 	from_time: str | None = None,
 	to_time: str | None = None,
+	customer: str | None = None,
 ):
 	tsd = frappe.qb.DocType("Timesheet Detail")
 	ts = frappe.qb.DocType("Timesheet")
@@ -530,6 +531,8 @@ def get_projectwise_timesheet_data(
 		query = query.where(tsd.project == project)
 	if parent:
 		query = query.where(tsd.parent == parent)
+	if customer:
+		query = query.where((ts.customer == customer) | (Coalesce(ts.customer, "") == ""))
 	if from_time and to_time:
 		query = query.where(Date(tsd.from_time).between(from_time, to_time))
 
@@ -843,6 +846,4 @@ def get_list_context(context=None):
 		"no_breadcrumbs": True,
 		"title": _("Timesheets"),
 		"get_list": get_timesheets_list,
-		"row_template": "templates/includes/timesheet/timesheet_row.html",
-		"list_template": "templates/includes/list/list.html",
 	}

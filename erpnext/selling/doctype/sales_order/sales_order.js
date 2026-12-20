@@ -54,7 +54,6 @@ frappe.ui.form.on("Sales Order", {
 		frm.set_query("sales_person", "sales_team", function () {
 			return {
 				filters: {
-					is_group: 0,
 					enabled: 1,
 				},
 			};
@@ -121,6 +120,7 @@ frappe.ui.form.on("Sales Order", {
 			if (
 				frm.doc.__onload &&
 				frm.doc.__onload.has_reserved_stock &&
+				frm.has_perm("write") &&
 				frappe.model.can_cancel("Stock Reservation Entry") &&
 				!frm.doc.is_subcontracted
 			) {
@@ -455,6 +455,7 @@ frappe.ui.form.on("Sales Order", {
 		});
 
 		frappe.call({
+			type: "QUERY",
 			doc: frm.doc,
 			method: "has_unreserved_stock",
 			args: {
@@ -907,6 +908,7 @@ frappe.ui.form.on("Sales Order Item", {
 		}
 
 		frappe.call({
+			type: "QUERY",
 			method: "get_delivery_schedule",
 			doc: frm.doc,
 			args: {
@@ -1861,7 +1863,7 @@ erpnext.selling.SalesOrderController = class SalesOrderController extends erpnex
 						reference_doctype: me.frm.doctype,
 						reference_name: me.frm.docname,
 						content: __("Reason for hold:") + " " + data.reason_for_hold,
-						comment_email: frappe.session.user,
+						comment_email: frappe.session.user_email,
 						comment_by: frappe.session.user_fullname,
 					},
 					callback: function (r) {

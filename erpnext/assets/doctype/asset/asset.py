@@ -137,7 +137,7 @@ class Asset(AccountsController):
 		self.validate_asset_and_reference()
 		self.validate_item()
 		self.validate_cost_center()
-		self.set_missing_values()
+		self.set_missing_values(check_category_access=True)
 		self.validate_gross_and_purchase_amount()
 		self.validate_finance_books()
 		self.sync_salvage_values()
@@ -442,12 +442,16 @@ class Asset(AccountsController):
 					title=_("Incorrect Date"),
 				)
 
-	def set_missing_values(self):
+	def set_missing_values(self, check_category_access=False):
 		if not self.asset_category:
 			self.asset_category = frappe.get_cached_value("Item", self.item_code, "asset_category")
 
 		if self.item_code and not self.get("finance_books"):
-			finance_books = get_item_details(self.item_code, self.asset_category, self.net_purchase_amount)
+			# the category may come from the Item after the create permission check, so the
+			# user's save checks it here; the Purchase Receipt's auto-created asset skips it
+			if check_category_access and not self.flags.ignore_permissions:
+				check_asset_category_access(self.asset_category)
+			finance_books = get_finance_books_from_category(self.asset_category, self.net_purchase_amount)
 			self.set("finance_books", finance_books)
 
 		if self.asset_owner == "Company" and not self.asset_owner_company:
@@ -694,12 +698,16 @@ class Asset(AccountsController):
 				"reference_doctype": reference_doctype,
 				"reference_name": reference_docname,
 			}
-		).insert()
+		).insert(ignore_permissions=True)
 		asset_movement.submit()
 
 	def set_depreciation_rate(self):
 		for d in self.get("finance_books"):
 			self.validate_asset_finance_books(d)
+			if self.is_derived_rate_unchanged(d):
+				# the stored rate came from the old values, so derive it again from the new ones
+				d.db_set("rate_of_depreciation", self.get_initial_depreciation_rate(d), update_modified=False)
+
 			d.db_set(
 				"is_rate_of_depreciation_entered",
 				self.is_entered_depreciation_rate(d),
@@ -875,6 +883,8 @@ class Asset(AccountsController):
 
 		for movement in movements:
 			movement = frappe.get_doc("Asset Movement", movement.get("name"))
+			if movement.purpose == "Receipt" and {d.asset for d in movement.assets} == {self.name}:
+				movement.flags.ignore_permissions = True
 			movement.cancel()
 
 	def delete_depreciation_entries(self):
@@ -1184,6 +1194,21 @@ class Asset(AccountsController):
 		elif args.get("depreciation_method") == "Written Down Value":
 			return self.get_written_down_value_rate(args, rate_field_precision, on_validate)
 
+	def is_derived_rate_unchanged(self, row) -> bool:
+		"""A rate that was derived from the old values, not entered, and that this save did not change."""
+		before = self.get_doc_before_save()
+		previous = before and before.get("finance_books", {"name": row.name})
+		precision = row.precision("rate_of_depreciation")
+		return bool(
+			previous
+			and row.depreciation_method == "Written Down Value"
+			and flt(row.expected_value_after_useful_life)
+			and not row.is_rate_of_depreciation_entered
+			and flt(previous[0].rate_of_depreciation, precision) == flt(row.rate_of_depreciation, precision)
+			# rows saved before the entered flag existed have it unset, so judge by the old values
+			and not before.is_entered_depreciation_rate(previous[0])
+		)
+
 	def is_entered_depreciation_rate(self, settings: Document | dict) -> bool:
 		"""A Written Down Value rate is entered when it differs from the rate derived from the salvage value.
 
@@ -1333,7 +1358,20 @@ def get_item_details(
 	asset_category: str,
 	net_purchase_amount: float,
 ):
-	frappe.has_permission("Asset Category", "read", asset_category, throw=True)
+	check_asset_category_access(asset_category)
+	return get_finance_books_from_category(asset_category, net_purchase_amount)
+
+
+def check_asset_category_access(asset_category):
+	# the rule link search uses: other companies' account rows don't hide the category
+	if not frappe.get_list("Asset Category", filters={"name": asset_category}, pluck="name", limit=1):
+		frappe.throw(
+			_("You do not have permission to access Asset Category {0}").format(frappe.bold(asset_category)),
+			frappe.PermissionError,
+		)
+
+
+def get_finance_books_from_category(asset_category, net_purchase_amount):
 	asset_category_doc = frappe.get_cached_doc("Asset Category", asset_category)
 	books = []
 	for d in asset_category_doc.finance_books:

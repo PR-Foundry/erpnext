@@ -1199,6 +1199,21 @@ class SubcontractingController(StockController):
 		bom_item.conversion_factor = item_row.conversion_factor
 		if self.subcontract_data.order_doctype == "Subcontracting Inward Order":
 			bom_item.pop("rate")
+
+		if self.doctype == "Subcontracting Inward Order" and (
+			rm_row := next(
+				(
+					d
+					for d in self.get(self.raw_material_table)
+					if d.reference_name == item_row.name and d.rm_item_code == bom_item.rm_item_code
+				),
+				None,
+			)
+		):
+			# inward orders track each material once per finished good row
+			rm_row.required_qty = flt(rm_row.required_qty + qty, rm_row.precision("required_qty"))
+			return
+
 		rm_obj = self.append(self.raw_material_table, bom_item)
 		if rm_obj.get("qty"):
 			# Qty field not exists
@@ -1890,18 +1905,26 @@ class SubcontractingController(StockController):
 
 	@frappe.whitelist()
 	def get_current_stock(self):
-		if self.doctype in ["Purchase Receipt", "Subcontracting Receipt"]:
-			if self.supplier_warehouse and self.get("supplied_items"):
-				validate_warehouse_company(self.supplier_warehouse, self.company)
+		if self.doctype not in ["Purchase Receipt", "Subcontracting Receipt"]:
+			return
 
-			for item in self.get("supplied_items"):
-				if self.supplier_warehouse:
-					actual_qty = frappe.db.get_value(
-						"Bin",
-						{"item_code": item.rm_item_code, "warehouse": self.supplier_warehouse},
-						"actual_qty",
-					)
-					item.current_stock = flt(actual_qty)
+		if not (self.supplier_warehouse and self.get("supplied_items")):
+			return
+
+		validate_warehouse_company(self.supplier_warehouse, self.company)
+		actual_qty = dict(
+			frappe.get_all(
+				"Bin",
+				filters={
+					"item_code": ["in", [item.rm_item_code for item in self.supplied_items]],
+					"warehouse": self.supplier_warehouse,
+				},
+				fields=["item_code", "actual_qty"],
+				as_list=True,
+			)
+		)
+		for item in self.supplied_items:
+			item.current_stock = flt(actual_qty.get(item.rm_item_code))
 
 	@property
 	def sub_contracted_items(self):

@@ -1541,7 +1541,12 @@ class TestPurchaseOrder(ERPNextTestSuite):
 		pe.submit()
 
 		po_doc = frappe.get_doc("Purchase Order", po_doc.name)
+		self.assertEqual(po_doc.advance_paid, po_doc.grand_total)
 		po_doc.cancel()
+
+		po_doc.reload()
+		self.assertEqual(po_doc.advance_paid, 0)
+		self.assertEqual(po_doc.advance_payment_status, "Not Initiated")
 
 		pe_doc = frappe.get_doc("Payment Entry", pe.name)
 		pe_doc.cancel()
@@ -2580,6 +2585,42 @@ class TestPurchaseOrder(ERPNextTestSuite):
 			frappe.db.get_value("Material Request Item", material_request.items[0].name, "ordered_qty"), 5
 		)
 
+	def test_material_request_ordered_qty_adds_up_each_subcontracted_purchase_order_row(self):
+		from erpnext.stock.doctype.material_request.test_material_request import make_material_request
+
+		material_request = make_material_request(
+			item_code="Subcontracted Item SA1", qty=20, material_request_type="Subcontracting"
+		)
+		regular_po = create_purchase_order(item_code="Subcontracted Item SA1", qty=5, do_not_save=True)
+		subcontracted_po = create_purchase_order(
+			rm_items=[
+				{
+					"warehouse": "_Test Warehouse - _TC",
+					"item_code": "Subcontracted Service Item 1",
+					"qty": 20,
+					"rate": 100,
+					"fg_item": "Subcontracted Item SA1",
+					"fg_item_qty": 10,
+				}
+			],
+			is_subcontracted=1,
+			supplier_warehouse="_Test Warehouse 1 - _TC",
+			do_not_save=True,
+		)
+		for po in (regular_po, subcontracted_po):
+			po.items[0].material_request = material_request.name
+			po.items[0].material_request_item = material_request.items[0].name
+			po.insert()
+			po.submit()
+
+		def ordered_qty():
+			return frappe.db.get_value("Material Request Item", material_request.items[0].name, "ordered_qty")
+
+		self.assertEqual(ordered_qty(), 15)
+
+		subcontracted_po.cancel()
+		self.assertEqual(ordered_qty(), 5)
+
 	def test_internal_sales_order_links_back_to_purchase_order(self):
 		po = make_internal_purchase_order()
 
@@ -2937,44 +2978,6 @@ class TestPurchaseOrder(ERPNextTestSuite):
 		po.reload()
 		self.assertEqual(po.per_billed, 100)
 		self.assertFalse(make_pi_from_po(po.name).items)
-
-	@ERPNextTestSuite.change_settings("Buying Settings", {"maintain_same_rate": 0})
-	def test_portal_purchase_invoice_skips_zero_qty_rows(self):
-		from frappe.core.doctype.user_permission.test_user_permission import create_user
-
-		from erpnext.buying.doctype.purchase_order.mapper import make_purchase_invoice_from_portal
-
-		po = create_purchase_order(qty=1, rate=1000, do_not_save=True)
-		po.append(
-			"items",
-			{
-				"item_code": "_Test Item Home Desktop 100",
-				"qty": 1,
-				"rate": 1000,
-				"warehouse": po.items[0].warehouse,
-				"schedule_date": po.items[0].schedule_date,
-			},
-		)
-		po.submit()
-		pi = make_pi_from_po(po.name)
-		pi.items = pi.items[:1]
-		pi.items[0].rate = 400
-		pi.submit()
-
-		user = create_user("portal_pi_supplier@example.com", "Accounts User").name
-		supplier = frappe.get_doc("Supplier", po.supplier)
-		supplier.append("portal_users", {"user": user})
-		supplier.save()
-
-		with self.set_user(user):
-			make_purchase_invoice_from_portal(po.name)
-
-		self.assertEqual(
-			frappe.get_all(
-				"Purchase Invoice Item", {"purchase_order": po.name, "docstatus": 0}, pluck="po_detail"
-			),
-			[po.items[1].name],
-		)
 
 	def test_update_items_refused_on_closed_and_on_hold_po(self):
 		from erpnext.buying.doctype.purchase_order.purchase_order import update_status

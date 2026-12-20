@@ -12,7 +12,6 @@ from frappe.utils.caching import request_cache
 
 import erpnext
 from erpnext.accounts.default_accounts import (
-	COST_OF_GOODS_SOLD,
 	ROUND_OFF,
 	ROUND_OFF_FOR_OPENING,
 	get_default_account,
@@ -95,6 +94,8 @@ def make_acc_dimensions_offsetting_entry(gl_map):
 			offsetting_entry = gle.copy()
 			debit = flt(gle.credit) / no_of_dimensions if gle.credit != 0 else 0
 			credit = flt(gle.debit) / no_of_dimensions if gle.debit != 0 else 0
+			debit_in_transaction_currency = flt(gle.get("credit_in_transaction_currency")) / no_of_dimensions
+			credit_in_transaction_currency = flt(gle.get("debit_in_transaction_currency")) / no_of_dimensions
 			offsetting_entry.update(
 				{
 					"account": dimension.offsetting_account,
@@ -102,6 +103,8 @@ def make_acc_dimensions_offsetting_entry(gl_map):
 					"credit": credit,
 					"debit_in_account_currency": debit,
 					"credit_in_account_currency": credit,
+					"debit_in_transaction_currency": debit_in_transaction_currency,
+					"credit_in_transaction_currency": credit_in_transaction_currency,
 					"remarks": _("Offsetting for Accounting Dimension") + f" - {dimension.name}",
 					"against_voucher": None,
 					"account_currency": dimension.account_currency,
@@ -619,10 +622,6 @@ def get_round_off_account_and_cost_center(company, voucher_type, voucher_no, use
 	round_off_cost_center = frappe.get_cached_value("Company", company, "round_off_cost_center")
 	round_off_for_opening = get_default_account(company, ROUND_OFF_FOR_OPENING)
 	round_off_account = get_default_account(company, ROUND_OFF)
-
-	# Use expense account as fallback
-	if not round_off_account:
-		round_off_account = get_default_account(company, COST_OF_GOODS_SOLD)
 
 	meta = frappe.get_meta(voucher_type)
 

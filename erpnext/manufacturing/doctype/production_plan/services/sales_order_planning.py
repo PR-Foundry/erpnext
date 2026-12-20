@@ -264,6 +264,7 @@ class SalesOrderSourcingService:
 		if self.doc.get_items_from == "Sales Order":
 			pi.sales_order = data.parent
 			pi.sales_order_item = data.name
+			pi.sales_order_packed_item = data.get("packed_item")
 			pi.description = data.description
 		elif self.doc.get_items_from == "Material Request":
 			pi.material_request = data.parent
@@ -285,11 +286,21 @@ class SalesOrderSourcingService:
 		}
 
 	def _apply_combined_refs(self, refs):
+		"""Clear the Sales Order and add references only on rows that combine several order lines."""
+		combined = {
+			bom_no: ref
+			for bom_no, ref in refs.items()
+			if len({detail["sales_order_item"] for detail in ref["so_details"]}) > 1
+		}
 		for po_item in self.doc.po_items:
-			po_item.planned_qty = refs[po_item.bom_no]["qty"]
-			po_item.pending_qty = refs[po_item.bom_no]["qty"]
-			po_item.sales_order = ""
-		self.add_pp_ref(refs)
+			ref = refs[po_item.bom_no]
+			po_item.planned_qty = ref["qty"]
+			po_item.pending_qty = ref["qty"]
+			if len(ref["so_details"]) > 1:
+				po_item.sales_order_packed_item = ""
+			if po_item.bom_no in combined:
+				po_item.sales_order = ""
+		self.add_pp_ref(combined)
 
 	def add_pp_ref(self, refs):
 		for bom_no in refs:

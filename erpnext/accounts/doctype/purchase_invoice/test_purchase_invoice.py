@@ -496,6 +496,18 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 		)
 		self.assertEqual(actual_qty, -5)
 
+	def test_partial_debit_note_against_a_receipt_sets_received_qty_from_its_qty(self):
+		pr = make_purchase_receipt(qty=60, rate=4)
+		pi = create_purchase_invoice_from_receipt(pr.name)
+		pi.submit()
+
+		debit_note = make_return_doc(pi.doctype, pi.name)
+		debit_note.items[0].qty = -10
+		debit_note.submit()
+
+		self.assertEqual(debit_note.items[0].received_qty, -10)
+		self.assertEqual(debit_note.per_received, 100)
+
 	def test_settled_purchase_invoice_cannot_be_held(self):
 		pi = make_purchase_invoice()
 
@@ -3015,7 +3027,7 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			0,
 		)
 
-	def test_offsetting_entries_for_accounting_dimensions(self):
+	def make_branch_offset_invoice(self, **args):
 		from erpnext.accounts.doctype.account.test_account import create_account
 
 		create_account(
@@ -3030,6 +3042,7 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			{
 				"company": "_Test Company",
 				"reference_document": "Branch",
+				"automatically_post_balancing_accounting_entry": 1,
 				"offsetting_account": "Offsetting - _TC",
 			},
 		)
@@ -3046,14 +3059,17 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			company="_Test Company",
 			do_not_save=True,
 			do_not_submit=True,
-			rate=1000,
-			price_list_rate=1000,
 			qty=1,
+			**args,
 		)
 		pi.branch = branch1.branch
 		pi.items[0].branch = branch2.branch
 		pi.save()
 		pi.submit()
+		return pi, branch1, branch2
+
+	def test_offsetting_entries_for_accounting_dimensions(self):
+		pi, branch1, branch2 = self.make_branch_offset_invoice(rate=1000, price_list_rate=1000)
 
 		expected_gle = [
 			["_Test Account Cost for Goods Sold - _TC", 1000, 0.0, nowdate(), branch2.branch],
@@ -3070,6 +3086,36 @@ class TestPurchaseInvoice(ERPNextTestSuite, StockTestMixin):
 			voucher_type="Purchase Invoice",
 			additional_columns=["branch"],
 		)
+
+	def test_offsetting_entries_swap_transaction_currency_amounts(self):
+		pi, branch1, branch2 = self.make_branch_offset_invoice(
+			supplier="_Test Supplier USD",
+			credit_to="_Test Payable USD - _TC",
+			currency="USD",
+			conversion_rate=50,
+			rate=20,
+			price_list_rate=20,
+		)
+
+		offsets = frappe.get_all(
+			"GL Entry",
+			filters={"voucher_no": pi.name, "account": "Offsetting - _TC", "is_cancelled": 0},
+			fields=[
+				"branch",
+				"debit",
+				"credit",
+				"debit_in_transaction_currency",
+				"credit_in_transaction_currency",
+			],
+		)
+		offsets = {row.branch: row for row in offsets}
+
+		self.assertEqual(offsets[branch1.branch].debit, 1000)
+		self.assertEqual(offsets[branch1.branch].debit_in_transaction_currency, 20)
+		self.assertEqual(offsets[branch1.branch].credit_in_transaction_currency, 0)
+		self.assertEqual(offsets[branch2.branch].credit, 1000)
+		self.assertEqual(offsets[branch2.branch].credit_in_transaction_currency, 20)
+		self.assertEqual(offsets[branch2.branch].debit_in_transaction_currency, 0)
 
 	def test_repost_accounting_entries(self):
 		# update repost settings
