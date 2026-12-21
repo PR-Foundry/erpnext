@@ -292,13 +292,23 @@ class TestPaymentRequest(ERPNextTestSuite):
 		self._get_payment_gateway_controller.side_effect = fail
 		self.addCleanup(setattr, self._get_payment_gateway_controller, "side_effect", None)
 
+		# The site's currency is not the test company's (INR), so building a USD order looks up a
+		# rate for the price list. That is the fixture, not the flow under test, and on a site with
+		# no internet (the release gate) it msgprints "Unable to find exchange rate" four times.
+		# Build the orders first and count only what make_payment_request itself shows
+		# (framework#473). A failing fetch reproduces that site wherever the suite runs.
+		fetch = patch("requests.get", side_effect=OSError("no internet"))
+		fetch.start()
+		self.addCleanup(fetch.stop)
+
 		# with the email muted, the error is the only sign that there is no link
 		for mute_email, shown in ((False, "The payment email was not sent"), (True, "Settings not found")):
+			sales_order = make_sales_order(currency="USD")
 			frappe.clear_messages()
 			with patch.object(PaymentRequest, "get_email_problem", return_value="No payment link"):
 				pr = make_payment_request(
 					dt="Sales Order",
-					dn=make_sales_order(currency="USD").name,
+					dn=sales_order.name,
 					recipient_id="saurabh@erpnext.com",
 					payment_gateway="_Test Gateway",
 					payment_account="_Test Bank USD - _TC",
